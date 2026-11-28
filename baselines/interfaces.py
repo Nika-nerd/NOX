@@ -11,6 +11,7 @@ from data.interfaces import RoundSample
 
 _SUPPORTED_BACKENDS = frozenset({"mlx", "soup", "soup-cli"})
 _SUPPORTED_FORMATS = frozenset({"messages", "prompt_completion"})
+_SUPPORTED_QUANTIZATIONS = frozenset({"none", "4bit", "8bit"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +31,10 @@ class LoRASFTConfig:
     dry_run: bool = False
     jsonl_format: str = "messages"
     mlx_python_bin: str = "python3"
+    quantization: str = "none"
+    val_split: float = 0.0
+    max_tokens: int = 128
+    include_metadata: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.model_name, str) or self.model_name.strip() == "":
@@ -46,11 +51,16 @@ class LoRASFTConfig:
             raise ValueError(
                 f"jsonl_format must be one of {sorted(_SUPPORTED_FORMATS)}, got {self.jsonl_format!r}"
             )
+        if self.quantization not in _SUPPORTED_QUANTIZATIONS:
+            raise ValueError(
+                f"quantization must be one of {sorted(_SUPPORTED_QUANTIZATIONS)}, got {self.quantization!r}"
+            )
         for name, val in (
             ("lora_rank", self.lora_rank),
             ("num_iters", self.num_iters),
             ("batch_size", self.batch_size),
             ("epochs", self.epochs),
+            ("max_tokens", self.max_tokens),
         ):
             if isinstance(val, bool) or not isinstance(val, int) or val < 1:
                 raise ValueError(f"{name} must be an int >= 1, got {val!r}")
@@ -63,8 +73,15 @@ class LoRASFTConfig:
             fval = float(val)
             if not math.isfinite(fval) or fval <= 0.0:
                 raise ValueError(f"{name} must be finite and > 0.0, got {val!r}")
+        if isinstance(self.val_split, bool) or not isinstance(self.val_split, (int, float)):
+            raise ValueError("val_split must be a float in [0.0, 0.5)")
+        vsplit = float(self.val_split)
+        if not math.isfinite(vsplit) or vsplit < 0.0 or vsplit >= 0.5:
+            raise ValueError(f"val_split must be in [0.0, 0.5), got {vsplit!r}")
         if not isinstance(self.dry_run, bool):
             raise ValueError("dry_run must be a bool")
+        if not isinstance(self.include_metadata, bool):
+            raise ValueError("include_metadata must be a bool")
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +108,7 @@ class LoRATrainResult:
     lora_rank: int = 8
     stdout: str = ""
     stderr: str = ""
+    config_path: str | None = None
 
 
 class LoRASFTBaseline(Protocol):

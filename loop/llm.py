@@ -112,14 +112,27 @@ class MLXLocalClient(ModelInferenceClient):
                 self.model_id,
                 adapter_path=self.adapter_path,
             )
+        prompt_text = full_prompt
+        if (
+            getattr(self._loaded_tokenizer, "chat_template", None)
+            and hasattr(self._loaded_tokenizer, "apply_chat_template")
+        ):
+            prompt_text = self._loaded_tokenizer.apply_chat_template(
+                [{"role": "user", "content": full_prompt}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
         output = generate(
             self._loaded_model,
             self._loaded_tokenizer,
-            prompt=full_prompt,
+            prompt=prompt_text,
             max_tokens=self.max_tokens,
             verbose=False,
         )
-        return str(output).strip()
+        text = str(output).strip()
+        if "<channel|>" in text:
+            text = text.split("<channel|>", 1)[-1].strip()
+        return text
 
 
 class MockLLMClient(ModelInferenceClient):

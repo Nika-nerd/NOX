@@ -1,4 +1,4 @@
-"""Unit tests for the SoupMLXLoRABaseline wrapper and JSONL preparation."""
+"""Unit tests for the SoupMLXLoRABaseline wrapper, soup.yaml generation, and JSONL preparation."""
 
 from __future__ import annotations
 
@@ -8,13 +8,25 @@ import tempfile
 import unittest
 
 from baselines.interfaces import CommandExecutionResult, LoRASFTConfig
-from baselines.lora_sft import SoupMLXLoRABaseline
+from baselines.lora_sft import (
+    SoupMLXLoRABaseline,
+    resolve_mlx_model_name,
+)
 from data.generator import ThematicRoundGenerator
 from loop.llm import MockLLMClient
 
 
 class TestLoRASFTBaseline(unittest.TestCase):
-    def test_config_validation_rejects_invalid_values(self) -> None:
+    def test_config_validation_and_model_alias_resolution(self) -> None:
+        self.assertEqual(
+            resolve_mlx_model_name("gemma4:e4b"),
+            "lmstudio-community/gemma-4-E4B-it-MLX-4bit",
+        )
+        self.assertEqual(
+            resolve_mlx_model_name("lmstudio-community/gemma-4-E4B-it-MLX-4bit"),
+            "lmstudio-community/gemma-4-E4B-it-MLX-4bit",
+        )
+
         with self.assertRaises(ValueError):
             LoRASFTConfig(lora_rank=0)
         with self.assertRaises(ValueError):
@@ -25,6 +37,10 @@ class TestLoRASFTBaseline(unittest.TestCase):
             LoRASFTConfig(jsonl_format="csv")
         with self.assertRaises(ValueError):
             LoRASFTConfig(learning_rate=-1e-4)
+        with self.assertRaises(ValueError):
+            LoRASFTConfig(quantization="2bit")
+        with self.assertRaises(ValueError):
+            LoRASFTConfig(val_split=0.8)
 
     def test_prepare_dataset_and_dry_run_mlx_and_soup(self) -> None:
         gen = ThematicRoundGenerator(seed=42, cases_per_stratum=40)
@@ -54,6 +70,7 @@ class TestLoRASFTBaseline(unittest.TestCase):
             first_obj = json.loads(lines[0])
             self.assertEqual(first_obj["messages"][0]["role"], "user")
             self.assertEqual(first_obj["messages"][1]["content"], r1_samples[0].expected_answer)
+            self.assertNotIn("metadata", first_obj)
 
             train_r1 = mlx_baseline.train_round(r1_jsonl, round_index=0)
             self.assertTrue(train_r1.dry_run)
@@ -61,7 +78,7 @@ class TestLoRASFTBaseline(unittest.TestCase):
             self.assertEqual(train_r1.epochs, 4)
             self.assertEqual(train_r1.train_samples, len(r1_samples))
             self.assertIn("mlx_lm.lora", train_r1.command)
-            self.assertIn("gemma4:e4b", train_r1.command)
+            self.assertIn("lmstudio-community/gemma-4-E4B-it-MLX-4bit", train_r1.command)
             self.assertIn("16", train_r1.command)
             manifest = json.loads(
                 (Path(train_r1.adapter_path) / "dry_run_manifest.json").read_text(encoding="utf-8")
@@ -73,13 +90,13 @@ class TestLoRASFTBaseline(unittest.TestCase):
             pred = mlx_baseline.predict("Тест?", adapter_path=train_r1.adapter_path)
             self.assertIn("DRY_RUN", pred)
 
-            # 2. soup-cli backend in dry_run mode, prompt_completion JSONL
+            # 2. soup-cli backend in dry_run mode, soup.yaml + prompt_completion JSONL
             soup_cfg = LoRASFTConfig(
                 model_name="gemma4:e4b",
                 backend="soup",
                 soup_cli_bin="soup-cli",
-                lora_rank=8,
-                epochs=2,
+                lora_rank=4,
+                epochs=1,
                 adapter_output_dir=str(adapter_root / "soup"),
                 dry_run=True,
                 jsonl_format="prompt_completion",
@@ -99,11 +116,18 @@ class TestLoRASFTBaseline(unittest.TestCase):
                 resume_adapter_path=train_r1.adapter_path,
             )
             self.assertEqual(train_r2.command[0], "soup-cli")
-            self.assertIn("--lora-r", train_r2.command)
-            self.assertIn("--epochs", train_r2.command)
-            self.assertIn("--resume-adapter", train_r2.command)
+            self.assertIn("train", train_r2.command)
+            self.assertIn("--config", train_r2.command)
+            self.assertIn("--yes", train_r2.command)
+            self.assertIn("--resume", train_r2.command)
+            assert train_r2.config_path is not None
+            soup_yaml = Path(train_r2.config_path).read_text(encoding="utf-8")
+            self.assertIn('base: "lmstudio-community/gemma-4-E4B-it-MLX-4bit"', soup_yaml)
+            self.assertIn('backend: "mlx"', soup_yaml)
+            self.assertIn("r: 4", soup_yaml)
+            self.assertIn("epochs: 1", soup_yaml)
 
-    def test_non_dry_run_with_mock_runner_and_inference_client(self) -> None:
+    def test_validate_dataset_and_non_dry_run_with_mock_runner(self) -> None:
         gen = ThematicRoundGenerator(seed=42, cases_per_stratum=40)
         r1_samples = gen.generate_round(0)[:8]
         recorded_commands: list[tuple[str, ...]] = []
@@ -119,10 +143,11 @@ class TestLoRASFTBaseline(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             cfg = LoRASFTConfig(
                 model_name="gemma4:e4b",
-                backend="mlx",
-                lora_rank=12,
-                epochs=3,
-                batch_size=4,
+                backend="soup",
+                soup_cli_bin="soup",
+                lora_rank=4,
+                epochs=1,
+                batch_size=2,
                 adapter_output_dir=str(Path(tmp_dir) / "adapters"),
                 dry_run=False,
             )
@@ -133,17 +158,19 @@ class TestLoRASFTBaseline(unittest.TestCase):
                 inference_client=mock_client,
             )
             ds_path = baseline.prepare_dataset(r1_samples, str(Path(tmp_dir) / "train.jsonl"))
-            result = baseline.train_round(ds_path, round_index=0)
+            val_res = baseline.validate_dataset(ds_path)
+            self.assertEqual(val_res.returncode, 0)
+            self.assertIn("validate", recorded_commands[0])
+            self.assertIn("chatml", recorded_commands[0])
 
+            result = baseline.train_round(ds_path, round_index=0)
             self.assertFalse(result.dry_run)
-            self.assertEqual(len(recorded_commands), 1)
+            self.assertEqual(len(recorded_commands), 2)
+            self.assertIn("train", recorded_commands[1])
+            self.assertIn("--yes", recorded_commands[1])
             self.assertAlmostEqual(result.train_loss or 0.0, 0.345)
-            # 8 samples / batch_size 4 * 3 epochs = 6 iters
-            idx = result.command.index("--iters")
-            self.assertEqual(result.command[idx + 1], "6")
             self.assertEqual(baseline.predict("q", adapter_path=result.adapter_path), "adapted answer")
 
-            # Failing command raises RuntimeError
             failing = SoupMLXLoRABaseline(
                 cfg,
                 command_runner=lambda _: CommandExecutionResult(returncode=2, stderr="oom"),
