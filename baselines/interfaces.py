@@ -33,7 +33,7 @@ class LoRASFTConfig:
     mlx_python_bin: str = "python3"
     quantization: str = "none"
     val_split: float = 0.0
-    max_tokens: int = 128
+    max_tokens: int = 1024
     include_metadata: bool = False
 
     def __post_init__(self) -> None:

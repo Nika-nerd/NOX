@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Sequence
+import inspect
 import math
 import re
 import statistics
@@ -28,6 +29,23 @@ def _normalize_ws(text: str) -> str:
 
 def _tokenize(text: str) -> list[str]:
     return _TOKEN_RE.findall(text.casefold())
+
+
+def _call_model_predict(
+    client: ModelInferenceClient,
+    prompt: str,
+    *,
+    context: Sequence[str],
+    max_tokens: int,
+    context_label: str,
+) -> str:
+    params = inspect.signature(client.predict).parameters
+    kwargs: dict[str, object] = {}
+    if "max_tokens" in params:
+        kwargs["max_tokens"] = max_tokens
+    if "context_label" in params:
+        kwargs["context_label"] = context_label
+    return client.predict(prompt, context=context, **kwargs)
 
 
 def compute_prediction_error(
@@ -103,8 +121,9 @@ class WakeStage(WakeEngine):
         *,
         filter_config: WakeFilterConfig | None = None,
         error_fn: Callable[[str, str, Sequence[str]], float] | None = None,
-        max_retrieved_literals: int = 8,
-        max_retrieved_rules: int = 8,
+        max_retrieved_literals: int = 12,
+        max_retrieved_rules: int = 12,
+        wake_max_tokens: int = 1024,
     ) -> None:
         self.model_client = model_client
         self.memory_store = memory_store
@@ -114,6 +133,7 @@ class WakeStage(WakeEngine):
         self.error_fn = error_fn or compute_prediction_error
         self.max_retrieved_literals = max_retrieved_literals
         self.max_retrieved_rules = max_retrieved_rules
+        self.wake_max_tokens = wake_max_tokens
         self._episode_counter = 0
         self._seen_errors: list[float] = []
 
@@ -157,7 +177,7 @@ class WakeStage(WakeEngine):
 
         context_lines: list[str] = []
         for lit in ordered_literals:
-            context_lines.append(f"[LITERAL {lit.id}] {lit.content}")
+            context_lines.append(f"[LITERAL {lit.id} | source={lit.metadata.source}] {lit.content}")
         for rule in ordered_rules:
             exc_part = f" | Исключения: {', '.join(rule.exceptions)}" if rule.exceptions else ""
             context_lines.append(
@@ -171,18 +191,45 @@ class WakeStage(WakeEngine):
             tuple(context_lines),
         )
 
+    def evaluate_sample(
+        self,
+        sample: RoundSample,
+        *,
+        max_tokens: int | None = None,
+    ) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+        """Read-only inference using VERIFIED memory without modifying buffer or store."""
+        lit_ids, rule_ids, context_lines = self._retrieve_context(sample)
+        prediction = _call_model_predict(
+            self.model_client,
+            sample.prompt,
+            context=context_lines,
+            max_tokens=max_tokens if max_tokens is not None else self.wake_max_tokens,
+            context_label=f"eval:{sample.sample_id}",
+        )
+        return prediction, lit_ids, rule_ids
+
     def _execute_sample(
         self,
         sample: RoundSample,
     ) -> tuple[PredictionEpisode, tuple[str, ...], tuple[str, ...]]:
         lit_ids, rule_ids, context_lines = self._retrieve_context(sample)
-        prediction = self.model_client.predict(sample.prompt, context=context_lines)
+        prediction = _call_model_predict(
+            self.model_client,
+            sample.prompt,
+            context=context_lines,
+            max_tokens=self.wake_max_tokens,
+            context_label=f"wake:r{sample.round_index}:{sample.sample_id}",
+        )
         exact_fragments = (
             sample.exact_fragments if sample.exact_fragments else (sample.expected_answer,)
         )
         error_score = float(self.error_fn(prediction, sample.expected_answer, exact_fragments))
 
-        tags_list: list[str] = [f"topic:{sample.topic}", *sample.context_tags]
+        tags_list: list[str] = [
+            f"topic:{sample.topic}",
+            f"sample:{sample.sample_id}",
+            *sample.context_tags,
+        ]
         if sample.is_revision:
             tags_list.append("revision")
         if sample.supersedes_id:

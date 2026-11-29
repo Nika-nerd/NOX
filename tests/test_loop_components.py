@@ -74,7 +74,7 @@ class TestLocalLLMAdapters(unittest.TestCase):
         )
         self.assertIsInstance(mlx_client, MLXLocalClient)
         out = mlx_client.predict("Тест")
-        self.assertEqual(out, "gemma4:e4b|/tmp/adapter|512|Тест")
+        self.assertEqual(out, "gemma4:e4b|/tmp/adapter|1024|Тест")
 
         mock_client = create_local_client("mock", responder={"Тест": "OK"})
         self.assertIsInstance(mock_client, MockLLMClient)

@@ -1,19 +1,61 @@
 """Experiment runner and metrics package for NOX."""
 
 from experiments.interfaces import (
+    EvalRecord,
     ExperimentID,
     ExperimentMetrics,
     ExperimentRunner,
+    MetricCategory,
     MetricsCalculator,
 )
-from experiments.metrics import DefaultMetricsCalculator
-from experiments.runner import NOXExperimentRunner
+from experiments.metrics import (
+    DataLeakageError,
+    DefaultMetricsCalculator,
+    assert_no_split_leakage,
+    classify_sample_category,
+    extract_final_answer,
+    normalize_math_formula,
+    score_conflict_revision,
+    score_eval_record,
+    score_literal,
+    score_retention,
+    score_rule_chain,
+)
+from experiments.runner import (
+    EXPERIMENT_ALIASES,
+    EXPERIMENT_PROFILES,
+    ExperimentProfile,
+    ExperimentRunConfig,
+    NOXExperimentRunner,
+    parse_domains,
+    parse_experiment_ids,
+    select_aligned_smoke_splits,
+)
 
 __all__ = [
+    "DataLeakageError",
     "DefaultMetricsCalculator",
+    "EXPERIMENT_ALIASES",
+    "EXPERIMENT_PROFILES",
+    "EvalRecord",
     "ExperimentID",
     "ExperimentMetrics",
+    "ExperimentProfile",
+    "ExperimentRunConfig",
     "ExperimentRunner",
+    "MetricCategory",
     "MetricsCalculator",
     "NOXExperimentRunner",
+    "assert_no_split_leakage",
+    "classify_sample_category",
+    "extract_final_answer",
+    "normalize_math_formula",
+    "parse_domains",
+    "parse_experiment_ids",
+    "score_conflict_revision",
+    "score_eval_record",
+    "score_literal",
+    "score_retention",
+    "score_rule_chain",
+    "select_aligned_smoke_splits",
 ]

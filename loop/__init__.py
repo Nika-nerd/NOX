@@ -18,8 +18,10 @@ from loop.llm import (
     MLXLocalClient,
     MockLLMClient,
     OllamaClient,
+    ParsedModelOutput,
     build_prompt_with_context,
     create_local_client,
+    parse_gemma_output,
 )
 from loop.pipeline import CognitiveLoopPipeline
 from loop.sleep import DefaultSleepConsolidator, SleepStage
@@ -44,6 +46,7 @@ __all__ = [
     "MockLLMClient",
     "ModelInferenceClient",
     "OllamaClient",
+    "ParsedModelOutput",
     "SleepConsolidator",
     "SleepPhaseResult",
     "SleepStage",
@@ -55,4 +58,5 @@ __all__ = [
     "compute_prediction_error",
     "create_local_client",
     "filter_episodes_by_error",
+    "parse_gemma_output",
 ]

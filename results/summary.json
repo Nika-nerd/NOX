@@ -1,0 +1,243 @@
+{
+  "config": {
+    "domains": [
+      "math"
+    ],
+    "experiments": [
+      "exp1_sequential_retention"
+    ],
+    "smoke": true,
+    "seed": 42,
+    "cases_per_stratum": 40,
+    "model_name": "lmstudio-community/gemma-4-E4B-it-MLX-4bit",
+    "llm_backend": "mlx",
+    "wake_max_tokens": 1536,
+    "sleep_max_tokens": 4096,
+    "eval_max_tokens": 1536,
+    "lora_rank": 4,
+    "lora_epochs": 1,
+    "lora_dry_run": false
+  },
+  "diagnostics": {
+    "total_truncated_thoughts": 0,
+    "eval_truncated_thoughts": 0,
+    "wake_truncated_thoughts": 0,
+    "sleep_truncated_thoughts": 0,
+    "leakage_checks_passed": true,
+    "details": {
+      "exp1_sequential_retention": [
+        {
+          "domain": "math",
+          "system": "cll",
+          "profile": {
+            "seed_offset": 0,
+            "slice_emphasis": "balanced",
+            "wake_filter_mode": "all",
+            "trigger_mode": "round_boundary",
+            "drop_zero_error": false
+          },
+          "wake_truncated_thoughts": 0,
+          "sleep_truncated_thoughts": 0,
+          "eval_truncated_thoughts": 0,
+          "sleep_cycles": [
+            {
+              "event": "sleep_cycle",
+              "experiment_id": "exp1_sequential_retention",
+              "domain": "math",
+              "system": "cll",
+              "round_index": 0,
+              "consolidated_episodes": 6,
+              "dropped_episodes": 0,
+              "created_literal_ids": [
+                "lit-r0-1",
+                "lit-r0-2",
+                "lit-r0-3",
+                "lit-r0-4",
+                "lit-r0-5",
+                "lit-r0-6"
+              ],
+              "updated_literal_ids": [],
+              "created_rule_ids": [
+                "rule-r0-1"
+              ],
+              "updated_rule_ids": [],
+              "conflict_resolutions": [],
+              "store_before": {
+                "literals_total": 0,
+                "rules_total": 0,
+                "literals_VERIFIED": 0,
+                "rules_VERIFIED": 0,
+                "literals_CONTESTED": 0,
+                "rules_CONTESTED": 0,
+                "literals_SUPERSEDED": 0,
+                "rules_SUPERSEDED": 0,
+                "literals_INVALIDATED": 0,
+                "rules_INVALIDATED": 0
+              },
+              "store_after": {
+                "literals_total": 6,
+                "rules_total": 1,
+                "literals_VERIFIED": 6,
+                "rules_VERIFIED": 1,
+                "literals_CONTESTED": 0,
+                "rules_CONTESTED": 0,
+                "literals_SUPERSEDED": 0,
+                "rules_SUPERSEDED": 0,
+                "literals_INVALIDATED": 0,
+                "rules_INVALIDATED": 0
+              },
+              "store_diff": {
+                "literals_VERIFIED": 6,
+                "literals_total": 6,
+                "rules_VERIFIED": 1,
+                "rules_total": 1
+              },
+              "raw_sleep_response": "{\n\"literals\": [\n{\n\"key\": \"k1\",\n\"content\": \"Оператор Θ_0(x, y) = (2*x + 3*y + 1) mod 11. Исключения: если x == y, результат 90. Если y == 0, результат 70.\",\n\"topic\": \"math\",\n\"source\": \"sample:math-r1-rule-0\"\n},\n{\n\"key\": \"k2\",\n\"content\": \"Оператор Θ_1(x, y) = (3*x + 4*y + 2) mod 12. Исключения: если x == y, результат 91. Если y == 0, результат 71.\",\n\"topic\": \"math\",\n\"source\": \"sample:math-r1-rule-1\"\n},\n{\n\"key\": \"k3\",\n\"content\": \"Оператор Θ_2(x, y) = (4*x + 5*y + 3) mod 13. Исключения: если x == y, результат 92. Если y == 0, результат 72.\",\n\"topic\": \"math\",\n\"source\": \"sample:math-r1-rule-2\"\n},\n{\n\"key\": \"k4\",\n\"content\": \"Аксиома Φ_0: Φ_0(x) = (3*x^2 + 19) mod 13.\",\n\"topic\": \"math\",\n\"source\": \"sample:math-r1-lit-0\"\n},\n{\n\"key\": \"k5\",\n\"content\": \"Аксиома Φ_1: Φ_1(x) = (4*x^2 + 21) mod 14.\",\n\"topic\": \"math\",\n\"source\": \"sample:math-r1-lit-1\"\n}\n],\n\"rules\": []\n}",
+              "sleep_truncated_thought": false,
+              "sleep_used_fallback": false
+            },
+            {
+              "event": "sleep_cycle",
+              "experiment_id": "exp1_sequential_retention",
+              "domain": "math",
+              "system": "cll",
+              "round_index": 1,
+              "consolidated_episodes": 4,
+              "dropped_episodes": 0,
+              "created_literal_ids": [
+                "lit-r1-7",
+                "lit-r1-8",
+                "lit-r1-9"
+              ],
+              "updated_literal_ids": [
+                "lit-r0-1",
+                "lit-r0-2"
+              ],
+              "created_rule_ids": [
+                "rule-r1-2",
+                "rule-r1-3",
+                "rule-r1-4",
+                "rule-r1-5"
+              ],
+              "updated_rule_ids": [],
+              "conflict_resolutions": [
+                {
+                  "target_literal_id": "lit-r0-1",
+                  "transitions": [
+                    "CONTESTED",
+                    "SUPERSEDED"
+                  ],
+                  "replacement_literal_id": "lit-r1-7",
+                  "affected_rule_ids": [],
+                  "reason": "Superseded by round 1 episode ep-r1-math-r2-rev-0-7"
+                },
+                {
+                  "target_literal_id": "lit-r0-2",
+                  "transitions": [
+                    "CONTESTED",
+                    "SUPERSEDED"
+                  ],
+                  "replacement_literal_id": "lit-r1-8",
+                  "affected_rule_ids": [],
+                  "reason": "Superseded by round 1 episode ep-r1-math-r2-rev-1-8"
+                }
+              ],
+              "store_before": {
+                "literals_total": 6,
+                "rules_total": 1,
+                "literals_VERIFIED": 6,
+                "rules_VERIFIED": 1,
+                "literals_CONTESTED": 0,
+                "rules_CONTESTED": 0,
+                "literals_SUPERSEDED": 0,
+                "rules_SUPERSEDED": 0,
+                "literals_INVALIDATED": 0,
+                "rules_INVALIDATED": 0
+              },
+              "store_after": {
+                "literals_total": 9,
+                "rules_total": 5,
+                "literals_VERIFIED": 7,
+                "rules_VERIFIED": 5,
+                "literals_CONTESTED": 0,
+                "rules_CONTESTED": 0,
+                "literals_SUPERSEDED": 2,
+                "rules_SUPERSEDED": 0,
+                "literals_INVALIDATED": 0,
+                "rules_INVALIDATED": 0
+              },
+              "store_diff": {
+                "literals_SUPERSEDED": 2,
+                "literals_VERIFIED": 1,
+                "literals_total": 3,
+                "rules_VERIFIED": 4,
+                "rules_total": 4
+              },
+              "raw_sleep_response": "{\"literals\": [{\"key\": \"lit-r0-1\", \"content\": \"Оператор Θ_0(x, y) = (2*x + 3*y + 4) mod 11. Исключения: если x == y, результат 90. Если y == 0, результат 70.\", \"topic\": \"math\", \"source\": \"sample:math-r2-rev-0\"}, {\"key\": \"lit-r0-2\", \"content\": \"Оператор Θ_1(x, y) = (3*x + 4*y + 5) mod 12. Исключения: если x == y, результат 91. Если y == 0, результат 71.\", \"topic\": \"math\", \"source\": \"sample:math-r2-rev-1\"}, {\"key\": \"lit-r0-3\", \"content\": \"Оператор Θ_2(x, y) = (4*x + 5*y + 3) mod 13. Исключения: если x == y, результат 92. Если y == 0, результат 72.\", \"topic\": \"math\", \"source\": \"sample:math-r1-rule-2\"}, {\"key\": \"lit-r0-4\", \"content\": \"Аксиома Φ_0: Φ_0(x) = (3*x^2 + 19) mod 13.\", \"topic\": \"math\", \"source\": \"sample:math-r2-valid-0\"}, {\"key\": \"lit-r0-5\", \"content\": \"Аксиома Φ_1: Φ_1(x) = (4*x^2 + 21) mod 14.\", \"topic\": \"math\", \"source\": \"sample:math-r1-lit-1\"}, {\"key\": \"lit-r0-6\", \"content\": \"100 * 1 = 100.\", \"topic\": \"math\", \"source\": \"sample:math-r2-noise-0\"}], \"rules\": [{\"key\": \"r_theta0\", \"subject_x\": \"x\", \"condition_y\": \"y\", \"consequence_z\": \"Θ_0(x, y)\", \"exceptions_w\": [\"x == y, результат 90\", \"y == 0, результат 70\"], \"literal_keys\": [\"lit-r0-1\"]}, {\"key\": \"r_theta1\", \"subject_x\": \"x\", \"condition_y\": \"y\", \"consequence_z\": \"Θ_1(x, y)\", \"exceptions_w\": [\"x == y, результат 91\", \"y == 0, результат 71\"], \"literal_keys\": [\"lit-r0-2\"]}, {\"key\": \"r_phi0\", \"subject_x\": \"x\", \"condition_y\": null, \"consequence_z\": \"Φ_0(x)\", \"exceptions_w\": [], \"literal_keys\": [\"lit-r0-4\"]}, {\"key\": \"r_noise_100\", \"subject_x\": \"100\", \"condition_y\": \"1\", \"consequence_z\": \"Результат\", \"exceptions_w\": [], \"literal_keys\": [\"lit-r0-6\"]}]}",
+              "sleep_truncated_thought": false,
+              "sleep_used_fallback": false
+            }
+          ],
+          "final_store_counts": {
+            "literals_total": 9,
+            "rules_total": 5,
+            "literals_VERIFIED": 7,
+            "rules_VERIFIED": 5,
+            "literals_CONTESTED": 0,
+            "rules_CONTESTED": 0,
+            "literals_SUPERSEDED": 2,
+            "rules_SUPERSEDED": 0,
+            "literals_INVALIDATED": 0,
+            "rules_INVALIDATED": 0
+          }
+        }
+      ]
+    }
+  },
+  "metrics": [
+    {
+      "experiment_id": "exp1_sequential_retention",
+      "system_name": "cll",
+      "domain": "math",
+      "round_index": 2,
+      "total_eval_samples": 8,
+      "accuracy": 1.0,
+      "literal_exact_match": 1.0,
+      "rule_chain_accuracy": 1.0,
+      "conflict_revision_accuracy": 1.0,
+      "revision_accuracy": 1.0,
+      "retention_score": 1.0,
+      "hallucination_rate": 0.0,
+      "truncated_thought_count": 0,
+      "wall_time_sec": 580.959675540973,
+      "counts_by_category": {
+        "LITERAL": 2,
+        "RULE_CHAIN": 2,
+        "CONFLICT_REVISION": 2,
+        "RETENTION": 2
+      }
+    },
+    {
+      "experiment_id": "exp1_sequential_retention",
+      "system_name": "lora_sft",
+      "domain": "math",
+      "round_index": 2,
+      "total_eval_samples": 8,
+      "accuracy": 0.0,
+      "literal_exact_match": 0.0,
+      "rule_chain_accuracy": 0.0,
+      "conflict_revision_accuracy": 0.0,
+      "revision_accuracy": 0.0,
+      "retention_score": 0.0,
+      "hallucination_rate": 0.0,
+      "truncated_thought_count": 0,
+      "wall_time_sec": 210.5361144170165,
+      "counts_by_category": {
+        "LITERAL": 2,
+        "RULE_CHAIN": 2,
+        "CONFLICT_REVISION": 2,
+        "RETENTION": 2
+      }
+    }
+  ]
+}
