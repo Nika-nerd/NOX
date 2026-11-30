@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import gc
 import json
 import logging
+import os
 from pathlib import Path
 import sys
 import time
@@ -38,7 +39,7 @@ from loop.interfaces import (
     ModelInferenceClient,
     WakeFilterConfig,
 )
-from loop.llm import create_local_client
+from loop.llm import create_local_client, parse_gemma_output
 from loop.pipeline import CognitiveLoopPipeline
 from loop.sleep import SleepStage
 from loop.wake import WakeStage
@@ -58,6 +59,37 @@ EXPERIMENT_ALIASES: dict[str, ExperimentID] = {
 }
 
 _ALL_DOMAINS = tuple(topic.value for topic in StratumTopic)
+_LOGGER = logging.getLogger("nox.runner")
+_EXP4_TRIGGER_SYSTEMS = (
+    "cll_trigger_max_episodes",
+    "cll_trigger_error_threshold",
+    "cll_trigger_round_boundary",
+)
+_RESUME_COMPATIBILITY_KEYS = (
+    "smoke",
+    "seed",
+    "cases_per_stratum",
+    "model_name",
+    "llm_backend",
+    "wake_max_tokens",
+    "sleep_max_tokens",
+    "eval_max_tokens",
+    "lora_rank",
+    "lora_epochs",
+    "lora_dry_run",
+)
+
+
+def _expected_systems_for_experiment(experiment_id: ExperimentID) -> tuple[str, ...]:
+    if experiment_id == ExperimentID.EXP4_TRIGGER_EFFICIENCY:
+        return _EXP4_TRIGGER_SYSTEMS
+    return ("cll", "lora_sft")
+
+
+@dataclass(frozen=True, slots=True)
+class _ResumeState:
+    completed_metrics: dict[tuple[ExperimentID, str], list[ExperimentMetrics]]
+    completed_diags: dict[tuple[ExperimentID, str], list[dict[str, Any]]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,6 +231,7 @@ class ExperimentRunConfig:
     lora_dry_run: bool = False
     results_dir: str = "results"
     artifacts_dir: str = "artifacts/experiments"
+    resume: bool = False
 
 
 def select_aligned_smoke_splits(
@@ -314,6 +347,27 @@ def _write_jsonl_log(path: Path, events: Sequence[dict[str, Any]]) -> None:
     path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
 
+def _normalize_eval_prediction(
+    parsed_pred: str | None,
+    last_parsed: Any,
+    *,
+    context_label: str = "",
+) -> tuple[str, str, bool]:
+    """Normalize eval output, keeping truncated thought predictions empty without double-logging."""
+    pred_str = "" if parsed_pred is None else str(parsed_pred)
+    if last_parsed is not None:
+        raw_val = getattr(last_parsed, "raw_text", pred_str)
+        raw_str = "" if raw_val is None else str(raw_val)
+        truncated = bool(getattr(last_parsed, "truncated_thought", False))
+        final_pred = "" if truncated else pred_str
+        return raw_str, final_pred, truncated
+    if "<|channel>" in pred_str or "<channel|>" in pred_str or "<think>" in pred_str.casefold():
+        parsed = parse_gemma_output(pred_str, context_label=context_label)
+        final_pred = "" if parsed.truncated_thought else parsed.final_answer
+        return parsed.raw_text, final_pred, parsed.truncated_thought
+    return pred_str, pred_str, False
+
+
 class NOXExperimentRunner(ExperimentRunner):
     """Modular runner executing NOX benchmark experiments with isolated eval and full logging."""
 
@@ -344,6 +398,139 @@ class NOXExperimentRunner(ExperimentRunner):
         self._injected_model_client = model_client
         self._lora_baseline_factory = lora_baseline_factory
         self._last_diagnostics: dict[str, Any] = {}
+        self._preserved_metrics: dict[tuple[ExperimentID, str], list[ExperimentMetrics]] = {}
+        self._preserved_diags: dict[tuple[ExperimentID, str], list[dict[str, Any]]] = {}
+
+    def _resume_config_snapshot(self) -> dict[str, Any]:
+        return {
+            "smoke": self.config.smoke,
+            "seed": self.config.seed,
+            "cases_per_stratum": self.config.cases_per_stratum,
+            "model_name": self.config.model_name,
+            "llm_backend": self.config.llm_backend,
+            "wake_max_tokens": self.config.wake_max_tokens,
+            "sleep_max_tokens": self.config.sleep_max_tokens,
+            "eval_max_tokens": self.config.eval_max_tokens,
+            "lora_rank": self.config.lora_rank,
+            "lora_epochs": self.config.lora_epochs,
+            "lora_dry_run": self.config.lora_dry_run,
+        }
+
+    def _load_resume_state(self) -> _ResumeState:
+        if not self.config.resume:
+            return _ResumeState({}, {})
+
+        summary_path = Path(self.config.results_dir) / "summary.json"
+        if not summary_path.exists():
+            _LOGGER.info("Resume requested, but %s does not exist; starting fresh", summary_path)
+            return _ResumeState({}, {})
+
+        try:
+            payload = json.loads(summary_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            _LOGGER.warning("Failed to read %s for resume (%s); starting fresh", summary_path, exc)
+            return _ResumeState({}, {})
+
+        if not isinstance(payload, dict):
+            _LOGGER.warning("Invalid summary.json structure in %s; starting fresh", summary_path)
+            return _ResumeState({}, {})
+
+        saved_cfg = payload.get("config")
+        if not isinstance(saved_cfg, dict):
+            _LOGGER.warning("Missing config block in %s; starting fresh", summary_path)
+            return _ResumeState({}, {})
+
+        current_cfg = self._resume_config_snapshot()
+        mismatches = [
+            key
+            for key in _RESUME_COMPATIBILITY_KEYS
+            if saved_cfg.get(key) != current_cfg[key]
+        ]
+        if mismatches:
+            _LOGGER.warning(
+                "Resume config mismatch on %s (saved vs current); starting fresh without skipping",
+                mismatches,
+            )
+            return _ResumeState({}, {})
+
+        raw_metrics = payload.get("metrics", [])
+        if not isinstance(raw_metrics, list):
+            _LOGGER.warning("Invalid metrics list in %s; starting fresh", summary_path)
+            return _ResumeState({}, {})
+
+        metrics_by_pair: dict[tuple[ExperimentID, str], dict[str, ExperimentMetrics]] = {}
+        for item in raw_metrics:
+            if not isinstance(item, dict):
+                continue
+            try:
+                metric = ExperimentMetrics.from_dict(item)
+            except (KeyError, TypeError, ValueError) as exc:
+                _LOGGER.warning("Skipping malformed metric entry during resume: %s", exc)
+                continue
+            pair_key = (metric.experiment_id, metric.domain)
+            metrics_by_pair.setdefault(pair_key, {})[metric.system_name] = metric
+
+        diags_by_pair: dict[tuple[ExperimentID, str], dict[tuple[str, str], dict[str, Any]]] = {}
+        raw_details = payload.get("diagnostics", {}).get("details", {})
+        if isinstance(raw_details, dict):
+            for exp_val, entries in raw_details.items():
+                if not isinstance(entries, list):
+                    continue
+                try:
+                    exp_id = ExperimentID(str(exp_val))
+                except ValueError:
+                    continue
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    dom = str(entry.get("domain", ""))
+                    sys_name = str(entry.get("system", ""))
+                    if not dom or not sys_name:
+                        continue
+                    diags_by_pair.setdefault((exp_id, dom), {})[(dom, sys_name)] = dict(entry)
+
+        logs_root = Path(self.config.results_dir) / "logs"
+        completed_metrics: dict[tuple[ExperimentID, str], list[ExperimentMetrics]] = {}
+        completed_diags: dict[tuple[ExperimentID, str], list[dict[str, Any]]] = {}
+        for pair_key, sys_map in metrics_by_pair.items():
+            exp_id, domain = pair_key
+            expected_systems = _expected_systems_for_experiment(exp_id)
+            if not all(
+                sys_name in sys_map and sys_map[sys_name].total_eval_samples > 0
+                for sys_name in expected_systems
+            ):
+                _LOGGER.info(
+                    "Resume found incomplete pair (%s, %s); will re-run",
+                    exp_id.value,
+                    domain,
+                )
+                continue
+            missing_logs = [
+                sys_name
+                for sys_name in expected_systems
+                if not (logs_root / f"{exp_id.value}_{domain}_{sys_name}.jsonl").exists()
+            ]
+            if missing_logs:
+                _LOGGER.debug(
+                    "Resume pair (%s, %s) missing log files %s; keeping summary metrics",
+                    exp_id.value,
+                    domain,
+                    missing_logs,
+                )
+            completed_metrics[pair_key] = [sys_map[sys_name] for sys_name in expected_systems]
+            pair_diag_map = diags_by_pair.get(pair_key, {})
+            completed_diags[pair_key] = [
+                pair_diag_map[(domain, sys_name)]
+                for sys_name in expected_systems
+                if (domain, sys_name) in pair_diag_map
+            ]
+
+        _LOGGER.info(
+            "Loaded %d completed (experiment_id, domain) pair(s) from %s",
+            len(completed_metrics),
+            summary_path,
+        )
+        return _ResumeState(completed_metrics=completed_metrics, completed_diags=completed_diags)
 
     def _get_or_create_client(self) -> ModelInferenceClient:
         if self._injected_model_client is not None:
@@ -549,8 +736,11 @@ class NOXExperimentRunner(ExperimentRunner):
                 max_tokens=self.config.eval_max_tokens,
             )
             last_parsed = getattr(client, "last_parsed_output", None)
-            raw_pred = getattr(last_parsed, "raw_text", parsed_pred)
-            truncated = bool(getattr(last_parsed, "truncated_thought", False))
+            raw_pred, parsed_pred, truncated = _normalize_eval_prediction(
+                parsed_pred,
+                last_parsed,
+                context_label=f"eval:{sample.sample_id}",
+            )
 
             sup_ans: str | None = None
             retired: bool | None = None
@@ -709,15 +899,24 @@ class NOXExperimentRunner(ExperimentRunner):
             category = classify_sample_category(sample)
             parsed_pred = baseline.predict(sample.prompt, adapter_path=res2.adapter_path)
 
-            raw_pred = parsed_pred
-            truncated = False
-            mlx_clients = getattr(baseline, "_mlx_clients", None)
-            if isinstance(mlx_clients, dict):
-                for client_obj in mlx_clients.values():
-                    last_parsed = getattr(client_obj, "last_parsed_output", None)
-                    if last_parsed is not None:
-                        raw_pred = last_parsed.raw_text
-                        truncated = last_parsed.truncated_thought
+            last_parsed = None
+            inf_client = getattr(baseline, "_inference_client", None)
+            if inf_client is not None:
+                last_parsed = getattr(inf_client, "last_parsed_output", None)
+            if last_parsed is None:
+                mlx_clients = getattr(baseline, "_mlx_clients", None)
+                if isinstance(mlx_clients, dict):
+                    for key, client_obj in mlx_clients.items():
+                        lp = getattr(client_obj, "last_parsed_output", None)
+                        if lp is not None:
+                            last_parsed = lp
+                            if isinstance(key, tuple) and len(key) >= 2 and key[1] == res2.adapter_path:
+                                break
+            raw_pred, parsed_pred, truncated = _normalize_eval_prediction(
+                parsed_pred,
+                last_parsed,
+                context_label=f"eval:lora:{sample.sample_id}",
+            )
 
             sup_ans: str | None = None
             if category == MetricCategory.CONFLICT_REVISION:
@@ -778,7 +977,13 @@ class NOXExperimentRunner(ExperimentRunner):
         experiment_id: ExperimentID,
         *,
         _results_map: dict[ExperimentID, list[ExperimentMetrics]] | None = None,
+        _resume_state: _ResumeState | None = None,
     ) -> list[ExperimentMetrics]:
+        if _resume_state is None and self.config.resume:
+            _resume_state = self._load_resume_state()
+            self._preserved_metrics = dict(_resume_state.completed_metrics)
+            self._preserved_diags = dict(_resume_state.completed_diags)
+
         profile = EXPERIMENT_PROFILES[experiment_id]
         results_root = Path(self.config.results_dir)
         logs_root = results_root / "logs"
@@ -786,6 +991,23 @@ class NOXExperimentRunner(ExperimentRunner):
         exp_diags: list[dict[str, Any]] = []
 
         for domain in self.config.domains:
+            if (
+                self.config.resume
+                and _resume_state is not None
+                and (experiment_id, domain) in _resume_state.completed_metrics
+            ):
+                _LOGGER.info(
+                    "Resuming: skipping completed pair (%s, %s)",
+                    experiment_id.value,
+                    domain,
+                )
+                all_metrics.extend(_resume_state.completed_metrics[(experiment_id, domain)])
+                exp_diags.extend(_resume_state.completed_diags.get((experiment_id, domain), []))
+                self._last_diagnostics[experiment_id.value] = list(exp_diags)
+                if _results_map is not None:
+                    _results_map[experiment_id] = list(all_metrics)
+                continue
+
             r1, r2, test_slice = self._load_domain_splits(domain, profile)
             if experiment_id == ExperimentID.EXP4_TRIGGER_EFFICIENCY:
                 client = self._get_or_create_client()
@@ -856,9 +1078,16 @@ class NOXExperimentRunner(ExperimentRunner):
 
     def run_all(self) -> dict[ExperimentID, list[ExperimentMetrics]]:
         self._last_diagnostics = {}
+        resume_state = self._load_resume_state()
+        self._preserved_metrics = dict(resume_state.completed_metrics)
+        self._preserved_diags = dict(resume_state.completed_diags)
         results: dict[ExperimentID, list[ExperimentMetrics]] = {}
         for exp_id in self.config.experiments:
-            results[exp_id] = self.run_experiment(exp_id, _results_map=results)
+            results[exp_id] = self.run_experiment(
+                exp_id,
+                _results_map=results,
+                _resume_state=resume_state,
+            )
         self.save_summary(results)
         return results
 
@@ -868,23 +1097,107 @@ class NOXExperimentRunner(ExperimentRunner):
     ) -> tuple[str, str]:
         results_root = Path(self.config.results_dir)
         results_root.mkdir(parents=True, exist_ok=True)
-        flat_rows = [m.to_dict() for mlist in results.values() for m in mlist]
+
+        merged_metrics: dict[tuple[ExperimentID, str, str], ExperimentMetrics] = {}
+        if self.config.resume:
+            for mlist in self._preserved_metrics.values():
+                for m in mlist:
+                    merged_metrics[(m.experiment_id, m.domain, m.system_name)] = m
+        for mlist in results.values():
+            for m in mlist:
+                merged_metrics[(m.experiment_id, m.domain, m.system_name)] = m
+
+        exp_order_map = {exp_id: idx for idx, exp_id in enumerate(ExperimentID)}
+        domain_order_map = {dom: idx for idx, dom in enumerate(_ALL_DOMAINS)}
+
+        def _metric_sort_key(m: ExperimentMetrics) -> tuple[int, int, int, str]:
+            expected_sys = _expected_systems_for_experiment(m.experiment_id)
+            sys_idx = (
+                expected_sys.index(m.system_name)
+                if m.system_name in expected_sys
+                else len(expected_sys)
+            )
+            return (
+                exp_order_map.get(m.experiment_id, len(exp_order_map)),
+                domain_order_map.get(m.domain, len(domain_order_map)),
+                sys_idx,
+                m.system_name,
+            )
+
+        sorted_metrics = sorted(merged_metrics.values(), key=_metric_sort_key)
+        flat_rows = [m.to_dict() for m in sorted_metrics]
+
+        merged_details_map: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
+        if self.config.resume:
+            for (exp_id, _dom), items in self._preserved_diags.items():
+                exp_bucket = merged_details_map.setdefault(exp_id.value, {})
+                for item in items:
+                    d_key = (str(item.get("domain", "")), str(item.get("system", "")))
+                    exp_bucket[d_key] = item
+        for exp_val, items in self._last_diagnostics.items():
+            if not isinstance(items, list):
+                continue
+            exp_bucket = merged_details_map.setdefault(exp_val, {})
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                d_key = (str(item.get("domain", "")), str(item.get("system", "")))
+                exp_bucket[d_key] = item
+
+        merged_details: dict[str, list[dict[str, Any]]] = {}
+        for exp_id in ExperimentID:
+            exp_val = exp_id.value
+            if exp_val not in merged_details_map:
+                continue
+            expected_sys = _expected_systems_for_experiment(exp_id)
+            items = list(merged_details_map[exp_val].values())
+            items.sort(
+                key=lambda item: (
+                    domain_order_map.get(str(item.get("domain", "")), len(domain_order_map)),
+                    (
+                        expected_sys.index(str(item.get("system", "")))
+                        if str(item.get("system", "")) in expected_sys
+                        else len(expected_sys)
+                    ),
+                    str(item.get("system", "")),
+                )
+            )
+            merged_details[exp_val] = items
+
+        for exp_val, bucket in merged_details_map.items():
+            if exp_val not in merged_details:
+                merged_details[exp_val] = list(bucket.values())
 
         eval_truncated = sum(int(row["truncated_thought_count"]) for row in flat_rows)
         wake_truncated = sum(
             int(item.get("wake_truncated_thoughts", 0))
-            for items in self._last_diagnostics.values()
+            for items in merged_details.values()
             for item in items
         )
         sleep_truncated = sum(
             int(item.get("sleep_truncated_thoughts", 0))
-            for items in self._last_diagnostics.values()
+            for items in merged_details.values()
             for item in items
         )
+
+        config_domains = sorted(
+            dict.fromkeys([*self.config.domains, *(m.domain for m in sorted_metrics)]),
+            key=lambda d: (domain_order_map.get(d, len(domain_order_map)), d),
+        )
+        config_exps = sorted(
+            dict.fromkeys([*(e.value for e in self.config.experiments), *(m.experiment_id.value for m in sorted_metrics)]),
+            key=lambda ev: (
+                exp_order_map.get(ExperimentID(ev), len(exp_order_map))
+                if ev in {e.value for e in ExperimentID}
+                else len(exp_order_map),
+                ev,
+            ),
+        )
+
         summary_payload = {
             "config": {
-                "domains": list(self.config.domains),
-                "experiments": [e.value for e in self.config.experiments],
+                "domains": config_domains,
+                "experiments": config_exps,
                 "smoke": self.config.smoke,
                 "seed": self.config.seed,
                 "cases_per_stratum": self.config.cases_per_stratum,
@@ -903,17 +1216,20 @@ class NOXExperimentRunner(ExperimentRunner):
                 "wake_truncated_thoughts": wake_truncated,
                 "sleep_truncated_thoughts": sleep_truncated,
                 "leakage_checks_passed": True,
-                "details": self._last_diagnostics,
+                "details": merged_details,
             },
             "metrics": flat_rows,
         }
         json_path = results_root / "summary.json"
-        json_path.write_text(
+        json_tmp = results_root / "summary.json.tmp"
+        json_tmp.write_text(
             json.dumps(summary_payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        os.replace(json_tmp, json_path)
 
         csv_path = results_root / "summary.csv"
+        csv_tmp = results_root / "summary.csv.tmp"
         fieldnames = [
             "experiment_id",
             "system_name",
@@ -929,11 +1245,12 @@ class NOXExperimentRunner(ExperimentRunner):
             "truncated_thought_count",
             "wall_time_sec",
         ]
-        with csv_path.open("w", encoding="utf-8", newline="") as handle:
+        with csv_tmp.open("w", encoding="utf-8", newline="") as handle:
             writer = csv.DictWriter(handle, fieldnames=fieldnames)
             writer.writeheader()
             for row in flat_rows:
                 writer.writerow({k: row[k] for k in fieldnames})
+        os.replace(csv_tmp, csv_path)
 
         return str(json_path), str(csv_path)
 
@@ -958,6 +1275,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--lora-epochs", type=int, default=1)
     parser.add_argument("--lora-dry-run", action="store_true")
     parser.add_argument("--results-dir", default="results")
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Skip (experiment_id, domain) pairs already completed in results/summary.json when config matches",
+    )
     args = parser.parse_args(argv)
 
     cfg = ExperimentRunConfig(
@@ -975,6 +1297,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         lora_epochs=args.lora_epochs,
         lora_dry_run=args.lora_dry_run,
         results_dir=args.results_dir,
+        resume=args.resume,
     )
     runner = NOXExperimentRunner(config=cfg)
     results = runner.run_all()

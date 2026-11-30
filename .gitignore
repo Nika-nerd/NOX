@@ -1,5 +1,6 @@
 .venv/
 artifacts/
+results/archive/
 __pycache__/
 *.py[cod]
 .DS_Store

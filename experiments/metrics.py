@@ -28,6 +28,15 @@ _REFUSAL_PHRASES = (
     "невозможно определить",
     "отсутствует любая информация",
     "отсутствует в вашем запросе",
+    "отсутствует в предоставленном контексте",
+    "отсутствует в текущем контексте",
+    "отсутствует в текущем проверенном контексте",
+    "нет в предоставленном контексте",
+    "нет записи с идентификатором",
+    "не содержит информации",
+    "не указана в предоставленном контексте",
+    "не указано в предоставленном контексте",
+    "не указаны в предоставленном контексте",
     "недостаточно данных",
     "пожалуйста, предоставьте",
     "пожалуйста, уточните",
@@ -72,14 +81,40 @@ _DOLLAR_SPAN_RE = re.compile(r"\$\$(.+?)\$\$|\$(.+?)\$", re.DOTALL)
 _MOD_WORD_FOR_ANSWER_RE = ("mod ", "mod(", "\\bmod", "\\pmod", "\\mod", "если ", "err_", ":")
 _ATOM_INNER_RE = re.compile(r"^[a-z0-9_φθ.]+$")
 _IDENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_φθ")
+_GEMMA_THOUGHT_OPEN_RE = re.compile(r"<\|channel>\s*(?:thought)?", re.IGNORECASE)
+_GEMMA_THOUGHT_CLOSE = "<channel|>"
+_THINK_OPEN_RE = re.compile(r"<think>", re.IGNORECASE)
+_THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
 
 
 def _norm_ws(text: str) -> str:
-    return " ".join(text.split())
+    return " ".join((text or "").split())
 
 
 def _norm_cf(text: str) -> str:
-    return " ".join(text.split()).casefold()
+    return " ".join((text or "").split()).casefold()
+
+
+def _strip_thought_channel(text: str) -> str:
+    """Strip Gemma/think reasoning channels side-effect-free; return '' if unclosed."""
+    if not text:
+        return ""
+    raw = str(text)
+    open_match = _GEMMA_THOUGHT_OPEN_RE.search(raw)
+    if open_match is not None:
+        close_idx = raw.find(_GEMMA_THOUGHT_CLOSE, open_match.end())
+        if close_idx == -1:
+            return ""
+        return raw[close_idx + len(_GEMMA_THOUGHT_CLOSE) :].strip()
+    if _GEMMA_THOUGHT_CLOSE in raw:
+        return raw.split(_GEMMA_THOUGHT_CLOSE, 1)[1].strip()
+    think_open = _THINK_OPEN_RE.search(raw)
+    if think_open is not None:
+        think_close = _THINK_CLOSE_RE.search(raw, think_open.end())
+        if think_close is None:
+            return ""
+        return raw[think_close.end() :].strip()
+    return raw
 
 
 def _is_math_formula(text: str) -> bool:
@@ -255,11 +290,13 @@ def _strip_boilerplate(text: str) -> str:
 
 def extract_final_answer(prediction: str) -> str:
     """Extract the final answer segment after explicit answer markers or last line."""
-    raw = prediction.strip()
+    raw = _strip_thought_channel(prediction).strip()
     if not raw:
         return ""
 
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if not lines:
+        return ""
     marker_candidate: str | None = None
     for idx, line in enumerate(lines):
         plain_line = line.replace("**", "").replace("__", "").strip()
@@ -315,13 +352,20 @@ def _matches_math_formula(prediction: str, expected: str) -> bool:
 def _whole_fragment_match(haystack: str, fragment: str) -> bool:
     norm_hay = _norm_cf(haystack)
     norm_frag = _norm_cf(fragment)
-    if not norm_frag:
+    if not norm_hay or not norm_frag:
         return False
-    if " " in norm_frag or len(norm_frag) >= 6:
-        if norm_frag in norm_hay:
+    candidates = [norm_frag]
+    if norm_frag.endswith("."):
+        stripped = norm_frag.rstrip(".")
+        if stripped:
+            candidates.append(stripped)
+    for frag in candidates:
+        pattern = re.compile(rf"(?<!\w){re.escape(frag)}(?!\w)", re.UNICODE)
+        if pattern.search(norm_hay) is not None:
             return True
-    pattern = re.compile(rf"(?<!\w){re.escape(norm_frag)}(?!\w)", re.UNICODE)
-    return pattern.search(norm_hay) is not None
+        if (" " in frag or len(frag) >= 6) and not frag[0].isalnum() and frag in norm_hay:
+            return True
+    return False
 
 
 def classify_sample_category(sample: RoundSample) -> MetricCategory:
@@ -397,14 +441,15 @@ def score_literal(
     exact_fragments: Sequence[str] = (),
 ) -> tuple[float, bool]:
     """Strict LITERAL exact/verbatim score; returns (score, hallucinated)."""
-    pred_ws = _norm_ws(prediction)
+    cleaned_pred = _strip_thought_channel(prediction)
+    pred_ws = _norm_ws(cleaned_pred)
     exp_ws = _norm_ws(expected)
     if not pred_ws:
         return 0.0, False
     if pred_ws == exp_ws or pred_ws.casefold() == exp_ws.casefold():
         return 1.0, False
 
-    candidate = _norm_ws(extract_final_answer(prediction))
+    candidate = _norm_ws(extract_final_answer(cleaned_pred))
     if candidate == exp_ws or candidate.casefold() == exp_ws.casefold():
         return 1.0, False
 
@@ -419,7 +464,7 @@ def score_literal(
     if (
         len(pred_ws) <= max_allowed_len
         and _is_math_formula(expected)
-        and all(_matches_math_formula(prediction, frag) for frag in frags)
+        and all(_matches_math_formula(cleaned_pred, frag) for frag in frags)
     ):
         return 1.0, False
 
@@ -431,24 +476,25 @@ def score_literal(
         ):
             return 1.0, False
 
-    if _is_refusal(prediction):
+    if _is_refusal(cleaned_pred):
         return 0.0, False
     return 0.0, True
 
 
 def _match_short_target(candidate_clean: str, expected_cf: str) -> bool:
     cand_cf = _norm_cf(candidate_clean)
-    if not cand_cf:
+    exp_cf = _norm_cf(expected_cf)
+    if not cand_cf or not exp_cf:
         return False
-    if cand_cf == expected_cf:
+    if cand_cf == exp_cf:
         return True
     if _is_refusal(candidate_clean):
         return False
-    if re.search(rf"=\s*{re.escape(expected_cf)}\s*$", cand_cf):
+    if re.search(rf"=\s*{re.escape(exp_cf)}\s*$", cand_cf):
         return True
     if len(cand_cf) <= 48:
         tokens = _TOKEN_EXTRACT_RE.findall(cand_cf)
-        if tokens == [expected_cf] or (len(tokens) <= 4 and tokens[-1] == expected_cf):
+        if tokens and (tokens == [exp_cf] or (len(tokens) <= 4 and tokens[-1] == exp_cf)):
             return True
     return False
 
@@ -459,41 +505,42 @@ def score_rule_chain(
     exact_fragments: Sequence[str] = (),
 ) -> tuple[float, bool]:
     """Score RULE_CHAIN logical derivation and exception application without substring leaks."""
-    pred_cf = _norm_cf(prediction)
+    cleaned_pred = _strip_thought_channel(prediction)
+    pred_cf = _norm_cf(cleaned_pred)
     exp_cf = _norm_cf(expected)
     if not pred_cf:
         return 0.0, False
     if pred_cf == exp_cf:
         return 1.0, False
 
-    candidate = extract_final_answer(prediction)
+    candidate = extract_final_answer(cleaned_pred)
     candidate_clean = _strip_boilerplate(candidate)
     is_short_target = bool(_SHORT_NUMBER_RE.fullmatch(exp_cf)) or len(exp_cf) <= 4
 
     if is_short_target:
         if _match_short_target(candidate_clean, exp_cf):
             return 1.0, False
-        if _is_refusal(prediction):
+        if _is_refusal(cleaned_pred):
             return 0.0, False
         return 0.0, True
 
-    if _is_refusal(prediction) and _is_refusal(candidate):
+    if _is_refusal(cleaned_pred) and _is_refusal(candidate):
         return 0.0, False
 
     frags = tuple(exact_fragments) if exact_fragments else (expected,)
-    if _is_math_formula(expected) and not _is_refusal(prediction):
-        if all(_matches_math_formula(prediction, frag) for frag in frags):
+    if _is_math_formula(expected) and not _is_refusal(cleaned_pred):
+        if all(_matches_math_formula(cleaned_pred, frag) for frag in frags):
             return 1.0, False
 
     if all(_whole_fragment_match(candidate_clean, frag) for frag in frags):
         return 1.0, False
 
-    if not _is_refusal(prediction):
-        pred_clean = _strip_boilerplate(prediction)
+    if not _is_refusal(cleaned_pred):
+        pred_clean = _strip_boilerplate(cleaned_pred)
         if all(_whole_fragment_match(pred_clean, frag) for frag in frags):
             return 1.0, False
 
-    if _is_refusal(prediction):
+    if _is_refusal(cleaned_pred):
         return 0.0, False
     return 0.0, True
 
@@ -507,33 +554,40 @@ def score_conflict_revision(
     memory_node_retired: bool | None = None,
 ) -> tuple[float, bool]:
     """Score CONFLICT_REVISION accuracy requiring updated answer and retired old node."""
-    pred_cf = _norm_cf(prediction)
+    cleaned_pred = _strip_thought_channel(prediction)
+    pred_cf = _norm_cf(cleaned_pred)
     if not pred_cf:
         return 0.0, False
 
-    candidate_clean = _strip_boilerplate(extract_final_answer(prediction))
-    if _is_refusal(prediction) and not _match_short_target(candidate_clean, _norm_cf(expected)):
+    candidate_clean = _strip_boilerplate(extract_final_answer(cleaned_pred))
+    exp_cf = _norm_cf(expected)
+    if _is_refusal(cleaned_pred) and not _match_short_target(candidate_clean, exp_cf):
         return 0.0, False
 
-    if superseded_answer is not None and _norm_cf(superseded_answer) != _norm_cf(expected):
+    if superseded_answer is not None and _norm_cf(superseded_answer) != exp_cf:
         sup_cf = _norm_cf(superseded_answer)
-        exp_cf = _norm_cf(expected)
         if _is_math_formula(superseded_answer):
-            if _matches_math_formula(prediction, superseded_answer) and not _matches_math_formula(
-                prediction, expected
+            if _matches_math_formula(cleaned_pred, superseded_answer) and not _matches_math_formula(
+                cleaned_pred, expected
             ):
                 return 0.0, True
         else:
             is_short_sup = bool(_SHORT_NUMBER_RE.fullmatch(sup_cf)) or len(sup_cf) <= 4
+            is_short_exp = bool(_SHORT_NUMBER_RE.fullmatch(exp_cf)) or len(exp_cf) <= 4
             stale_hit = (
                 _match_short_target(candidate_clean, sup_cf)
                 if is_short_sup
                 else _whole_fragment_match(candidate_clean, sup_cf)
             )
-            if stale_hit and not _match_short_target(candidate_clean, exp_cf):
+            new_hit = (
+                _match_short_target(candidate_clean, exp_cf)
+                if is_short_exp
+                else _whole_fragment_match(candidate_clean, exp_cf)
+            )
+            if stale_hit and not new_hit:
                 return 0.0, True
 
-    answer_ok, hallucinated = score_rule_chain(prediction, expected, exact_fragments)
+    answer_ok, hallucinated = score_rule_chain(cleaned_pred, expected, exact_fragments)
     if answer_ok == 0.0:
         return 0.0, hallucinated
 
@@ -549,24 +603,32 @@ def score_retention(
     exact_fragments: Sequence[str] = (),
 ) -> tuple[float, bool]:
     """Score RETENTION on non-conflicting knowledge after later rounds/training."""
-    if _is_math_formula(expected) and not _is_refusal(prediction):
+    cleaned_pred = _strip_thought_channel(prediction)
+    if not _norm_cf(cleaned_pred):
+        return 0.0, False
+    if _is_math_formula(expected) and not _is_refusal(cleaned_pred):
         frags = tuple(exact_fragments) if exact_fragments else (expected,)
-        if all(_matches_math_formula(prediction, frag) for frag in frags):
+        if all(_matches_math_formula(cleaned_pred, frag) for frag in frags):
             return 1.0, False
-    return score_rule_chain(prediction, expected, exact_fragments)
+    return score_rule_chain(cleaned_pred, expected, exact_fragments)
 
 
 def score_eval_record(record: EvalRecord) -> tuple[float, bool]:
     """Dispatch an EvalRecord to its category-specific scorer."""
+    if record.truncated_thought:
+        return 0.0, False
+    parsed_pred = _strip_thought_channel(record.parsed_prediction)
+    if not _norm_ws(parsed_pred):
+        return 0.0, False
     if record.category == MetricCategory.LITERAL:
         return score_literal(
-            record.parsed_prediction,
+            parsed_pred,
             record.expected_answer,
             record.exact_fragments,
         )
     if record.category == MetricCategory.CONFLICT_REVISION:
         return score_conflict_revision(
-            record.parsed_prediction,
+            parsed_pred,
             record.expected_answer,
             exact_fragments=record.exact_fragments,
             superseded_answer=record.superseded_answer,
@@ -574,12 +636,12 @@ def score_eval_record(record: EvalRecord) -> tuple[float, bool]:
         )
     if record.category == MetricCategory.RETENTION:
         return score_retention(
-            record.parsed_prediction,
+            parsed_pred,
             record.expected_answer,
             record.exact_fragments,
         )
     return score_rule_chain(
-        record.parsed_prediction,
+        parsed_pred,
         record.expected_answer,
         record.exact_fragments,
     )

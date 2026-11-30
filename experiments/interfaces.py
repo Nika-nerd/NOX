@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Protocol
@@ -84,6 +84,40 @@ class ExperimentMetrics:
             "wall_time_sec": self.wall_time_sec,
             "counts_by_category": dict(self.counts_by_category),
         }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExperimentMetrics:
+        raw_counts = data.get("counts_by_category", ())
+        counts: tuple[tuple[str, int], ...]
+        if isinstance(raw_counts, Mapping):
+            counts = tuple((str(k), int(v)) for k, v in raw_counts.items())
+        elif isinstance(raw_counts, Sequence) and not isinstance(raw_counts, (str, bytes)):
+            counts = tuple((str(k), int(v)) for k, v in raw_counts)
+        else:
+            counts = ()
+        conflict_acc = float(
+            data.get("conflict_revision_accuracy", data.get("revision_accuracy", 0.0))
+        )
+        revision_acc = float(
+            data.get("revision_accuracy", data.get("conflict_revision_accuracy", 0.0))
+        )
+        return cls(
+            experiment_id=ExperimentID(str(data["experiment_id"])),
+            system_name=str(data["system_name"]),
+            round_index=int(data["round_index"]),
+            accuracy=float(data["accuracy"]),
+            retention_score=float(data["retention_score"]),
+            revision_accuracy=revision_acc,
+            literal_exact_match=float(data["literal_exact_match"]),
+            hallucination_rate=float(data["hallucination_rate"]),
+            wall_time_sec=float(data["wall_time_sec"]),
+            rule_chain_accuracy=float(data.get("rule_chain_accuracy", 0.0)),
+            conflict_revision_accuracy=conflict_acc,
+            truncated_thought_count=int(data.get("truncated_thought_count", 0)),
+            total_eval_samples=int(data.get("total_eval_samples", 0)),
+            domain=str(data.get("domain", "all")),
+            counts_by_category=counts,
+        )
 
 
 class MetricsCalculator(Protocol):

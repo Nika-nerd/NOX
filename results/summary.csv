@@ -1,3 +1,0 @@
-experiment_id,system_name,domain,round_index,total_eval_samples,accuracy,literal_exact_match,rule_chain_accuracy,conflict_revision_accuracy,retention_score,hallucination_rate,truncated_thought_count,wall_time_sec
-exp1_sequential_retention,cll,math,2,8,1.0,1.0,1.0,1.0,1.0,0.0,0,580.959675540973
-exp1_sequential_retention,lora_sft,math,2,8,0.0,0.0,0.0,0.0,0.0,0.0,0,210.5361144170165

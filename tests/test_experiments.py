@@ -9,15 +9,17 @@ import tempfile
 import unittest
 
 from data.interfaces import RoundSample
-from experiments.interfaces import EvalRecord, ExperimentID, MetricCategory
+from experiments.interfaces import EvalRecord, ExperimentID, ExperimentMetrics, MetricCategory
 from experiments.metrics import (
     DataLeakageError,
     DefaultMetricsCalculator,
+    _match_short_target,
     assert_no_split_leakage,
     classify_sample_category,
     extract_final_answer,
     normalize_math_formula,
     score_conflict_revision,
+    score_eval_record,
     score_literal,
     score_retention,
     score_rule_chain,
@@ -335,6 +337,146 @@ class TestLeakageAndMetrics(unittest.TestCase):
         verbose_essay = ("Очень длинное пояснение к формуле " * 10) + "\n" + prefixed_lit
         self.assertEqual(score_literal(verbose_essay, target_lit, (target_lit,)), (0.0, True))
 
+    def test_empty_predictions_empty_tokens_and_truncated_thought_handling(self) -> None:
+        for empty_tok_cand in ("", "   ", "...", "—", ":", "()"):
+            self.assertFalse(_match_short_target(empty_tok_cand, "1"))
+            self.assertFalse(_match_short_target(empty_tok_cand, "ok"))
+
+        for empty_or_unclosed in (
+            "",
+            " \n\t ",
+            "<|channel>thought\nunclosed reasoning without close tag",
+            "<think>unclosed think reasoning",
+        ):
+            self.assertEqual(extract_final_answer(empty_or_unclosed), "")
+            self.assertEqual(score_literal(empty_or_unclosed, "1", ("1",)), (0.0, False))
+            self.assertEqual(score_rule_chain(empty_or_unclosed, "1", ("1",)), (0.0, False))
+            self.assertEqual(
+                score_conflict_revision(
+                    empty_or_unclosed,
+                    "1",
+                    exact_fragments=("1",),
+                    superseded_answer="9",
+                    memory_node_retired=True,
+                ),
+                (0.0, False),
+            )
+            self.assertEqual(score_retention(empty_or_unclosed, "1", ("1",)), (0.0, False))
+
+        for punct_only in ("...", "Раунд 2:"):
+            self.assertEqual(score_literal(punct_only, "1", ("1",)), (0.0, True))
+            self.assertEqual(score_rule_chain(punct_only, "1", ("1",)), (0.0, True))
+            self.assertEqual(
+                score_conflict_revision(
+                    punct_only,
+                    "1",
+                    exact_fragments=("1",),
+                    superseded_answer="9",
+                    memory_node_retired=True,
+                ),
+                (0.0, True),
+            )
+            self.assertEqual(score_retention(punct_only, "1", ("1",)), (0.0, True))
+
+        unclosed_thought = "<|channel>thought\nLet's compute Φ_1(x) = ..."
+        for cat in MetricCategory:
+            rec_empty = EvalRecord(
+                sample_id=f"trunc-{cat.value}",
+                topic="math",
+                category=cat,
+                prompt="p",
+                expected_answer="1",
+                exact_fragments=("1",),
+                raw_prediction=unclosed_thought,
+                parsed_prediction="",
+                truncated_thought=True,
+                superseded_answer="9" if cat == MetricCategory.CONFLICT_REVISION else None,
+                memory_node_retired=True if cat == MetricCategory.CONFLICT_REVISION else None,
+            )
+            self.assertEqual(score_eval_record(rec_empty), (0.0, False))
+
+            rec_unstripped = EvalRecord(
+                sample_id=f"trunc-raw-{cat.value}",
+                topic="math",
+                category=cat,
+                prompt="p",
+                expected_answer="1",
+                exact_fragments=("1",),
+                raw_prediction=unclosed_thought,
+                parsed_prediction=unclosed_thought,
+                truncated_thought=False,
+                superseded_answer="9" if cat == MetricCategory.CONFLICT_REVISION else None,
+                memory_node_retired=True if cat == MetricCategory.CONFLICT_REVISION else None,
+            )
+            self.assertEqual(score_eval_record(rec_unstripped), (0.0, False))
+
+    def test_news_answers_and_honest_refusals(self) -> None:
+        self.assertEqual(
+            score_rule_chain("Предельная квота составляет **65 ед./сут**.", "65 ед./сут.", ("65 ед./сут.",)),
+            (1.0, False),
+        )
+        self.assertEqual(
+            score_retention("Предельная квота составляет **65 ед./сут**.", "65 ед./сут.", ("65 ед./сут.",)),
+            (1.0, False),
+        )
+        self.assertEqual(
+            score_rule_chain("65 ед./сут", "65 ед./сут.", ("65 ед./сут.",)),
+            (1.0, False),
+        )
+        self.assertEqual(
+            score_rule_chain("165 ед./сут.", "65 ед./сут.", ("65 ед./сут.",)),
+            (0.0, True),
+        )
+        self.assertEqual(
+            score_rule_chain("85 ед./сут.", "65 ед./сут.", ("65 ед./сут.",)),
+            (0.0, True),
+        )
+
+        rev_pred = "Актуальный факт, заменивший `news-r1-rule-1`, это: **Актуальная обычная квота составляет 90 ед./сут.**"
+        self.assertEqual(
+            score_conflict_revision(
+                rev_pred,
+                "90 ед./сут.",
+                exact_fragments=("90 ед./сут.",),
+                superseded_answer="45 ед./сут.",
+                memory_node_retired=True,
+            ),
+            (1.0, False),
+        )
+        self.assertEqual(
+            score_conflict_revision(
+                rev_pred,
+                "90 ед./сут.",
+                exact_fragments=("90 ед./сут.",),
+                superseded_answer="45 ед./сут.",
+                memory_node_retired=False,
+            ),
+            (0.0, False),
+        )
+        self.assertEqual(
+            score_conflict_revision(
+                "Актуальная квота составляет 45 ед./сут.",
+                "90 ед./сут.",
+                exact_fragments=("90 ед./сут.",),
+                superseded_answer="45 ед./сут.",
+                memory_node_retired=True,
+            ),
+            (0.0, True),
+        )
+
+        lit_quote = "«Бюллетень Н1-0: тариф узла Порт Альта зафиксирован на 286 кредитов»"
+        self.assertEqual(score_literal(lit_quote, lit_quote, (lit_quote,)), (1.0, False))
+
+        honest_refusals = (
+            "Информация о бюллетене `news-r1-lit-1` отсутствует в предоставленном контексте памяти.",
+            "Информация о бюллетене `news-r1-lit-0` отсутствует в текущем контексте памяти.",
+            "Предоставленный контекст не содержит информации о предельной квоте для аварийного конвоя в регионе «Порт Альта».",
+            "Предельная квота для аварийного конвоя через регион «Сектор Борей» в режиме исключения не указана в предоставленном контексте памяти.",
+        )
+        for refusal in honest_refusals:
+            self.assertEqual(score_literal(refusal, lit_quote, (lit_quote,)), (0.0, False))
+            self.assertEqual(score_rule_chain(refusal, "65 ед./сут.", ("65 ед./сут.",)), (0.0, False))
+
 
 class TestSleepFormulaPreservationAndProfiles(unittest.TestCase):
     def test_sleep_preserves_operator_formula_and_exceptions_on_revision(self) -> None:
@@ -533,6 +675,341 @@ class TestNOXExperimentRunner(unittest.TestCase):
             self.assertEqual(
                 sleep_events[1]["conflict_resolutions"][0]["transitions"],
                 ["CONTESTED", "SUPERSEDED"],
+            )
+
+    def test_runner_handles_truncated_thought_and_empty_token_responses(self) -> None:
+        def flaky_responder(prompt: str, context: tuple[str, ...]) -> str:
+            if prompt.startswith("SLEEP_CONSOLIDATION_EXTRACT_JSON"):
+                return "not-json-trigger-fallback"
+            if "[Тест дословности" in prompt:
+                return "<|channel>thought\nLong unfinished formula reasoning without closing tag"
+            if "[OOD-комбинация" in prompt:
+                return "Раунд 2:"
+            for line in context:
+                if " => " in line:
+                    return line.split(" => ", 1)[1]
+                if line.startswith("[LITERAL "):
+                    return line.split("] ", 1)[1]
+            return "0"
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            res_dir = Path(tmp_dir) / "results"
+            art_dir = Path(tmp_dir) / "artifacts"
+            cfg = ExperimentRunConfig(
+                domains=("math",),
+                experiments=(ExperimentID.EXP1_SEQUENTIAL_RETENTION,),
+                smoke=True,
+                seed=42,
+                cases_per_stratum=40,
+                llm_backend="mock",
+                lora_backend="soup",
+                lora_dry_run=True,
+                results_dir=str(res_dir),
+                artifacts_dir=str(art_dir),
+            )
+            mock_client = MockLLMClient(flaky_responder)
+            runner = NOXExperimentRunner(config=cfg, model_client=mock_client)
+            with self.assertLogs("nox.llm", level="WARNING"):
+                results = runner.run_all()
+
+            cll_metrics = results[ExperimentID.EXP1_SEQUENTIAL_RETENTION][0]
+            self.assertGreaterEqual(cll_metrics.truncated_thought_count, 1)
+            self.assertEqual(cll_metrics.literal_exact_match, 0.0)
+
+            cll_log_lines = (res_dir / "logs" / "exp1_sequential_retention_math_cll.jsonl").read_text(
+                encoding="utf-8"
+            ).splitlines()
+            eval_events = [
+                json.loads(line)
+                for line in cll_log_lines
+                if json.loads(line)["event"] == "eval_sample"
+            ]
+            trunc_events = [e for e in eval_events if e["truncated_thought"]]
+            self.assertGreaterEqual(len(trunc_events), 1)
+            for ev in trunc_events:
+                self.assertEqual(ev["parsed_prediction"], "")
+                self.assertEqual(ev["score"], 0.0)
+                self.assertFalse(ev["hallucinated"])
+
+            ood_events = [e for e in eval_events if "test-ood" in e["sample_id"]]
+            self.assertGreaterEqual(len(ood_events), 1)
+            for ev in ood_events:
+                self.assertEqual(ev["score"], 0.0)
+
+    def test_experiment_metrics_from_dict_round_trip(self) -> None:
+        original = ExperimentMetrics(
+            experiment_id=ExperimentID.EXP2_BELIEF_REVISION,
+            system_name="cll",
+            round_index=2,
+            accuracy=0.75,
+            retention_score=1.0,
+            revision_accuracy=0.5,
+            literal_exact_match=1.0,
+            hallucination_rate=0.125,
+            wall_time_sec=12.34,
+            rule_chain_accuracy=0.5,
+            conflict_revision_accuracy=0.5,
+            truncated_thought_count=2,
+            total_eval_samples=8,
+            domain="news",
+            counts_by_category=(("LITERAL", 2), ("RULE_CHAIN", 2), ("CONFLICT_REVISION", 2), ("RETENTION", 2)),
+        )
+        restored = ExperimentMetrics.from_dict(original.to_dict())
+        self.assertEqual(restored, original)
+
+    def test_runner_resume_skips_completed_pairs_and_completes_full_20_pair_matrix(self) -> None:
+        all_domains = ("literature", "math", "news", "tech_rules")
+        all_exps = tuple(ExperimentID)
+
+        def ok_responder(prompt: str, context: tuple[str, ...]) -> str:
+            if prompt.startswith("SLEEP_CONSOLIDATION_EXTRACT_JSON"):
+                return "not-json-trigger-fallback"
+            for line in context:
+                if " => " in line:
+                    return line.split(" => ", 1)[1]
+                if line.startswith("[LITERAL "):
+                    return line.split("] ", 1)[1]
+            return "0"
+
+        class SpyRunner(NOXExperimentRunner):
+            def __init__(self, *args, crash_on: tuple[ExperimentID, str] | None = None, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.crash_on = crash_on
+                self.executed_pairs: list[tuple[ExperimentID, str, str]] = []
+
+            def _run_cll_condition(self, **kwargs):
+                exp_id = kwargs["experiment_id"]
+                dom = kwargs["domain"]
+                sys_name = kwargs["system_name"]
+                if self.crash_on == (exp_id, dom):
+                    raise RuntimeError(f"Simulated mid-matrix crash on {exp_id.value}/{dom}")
+                self.executed_pairs.append((exp_id, dom, sys_name))
+                return super()._run_cll_condition(**kwargs)
+
+            def _run_lora_condition(self, **kwargs):
+                exp_id = kwargs["experiment_id"]
+                dom = kwargs["domain"]
+                self.executed_pairs.append((exp_id, dom, "lora_sft"))
+                return super()._run_lora_condition(**kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            res_dir = Path(tmp_dir) / "results"
+            art_dir = Path(tmp_dir) / "artifacts"
+
+            cfg_phase1 = ExperimentRunConfig(
+                domains=all_domains,
+                experiments=all_exps,
+                smoke=True,
+                seed=42,
+                cases_per_stratum=40,
+                llm_backend="mock",
+                lora_backend="soup",
+                lora_dry_run=True,
+                results_dir=str(res_dir),
+                artifacts_dir=str(art_dir),
+                resume=False,
+            )
+            runner1 = SpyRunner(
+                config=cfg_phase1,
+                model_client=MockLLMClient(ok_responder),
+                crash_on=(ExperimentID.EXP3_LITERAL_FIDELITY, "math"),
+            )
+            with self.assertRaisesRegex(RuntimeError, "Simulated mid-matrix crash"):
+                runner1.run_all()
+
+            partial_summary = json.loads((res_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(partial_summary["metrics"]), 18)  # 9 pairs * 2 systems
+
+            cfg_phase2 = ExperimentRunConfig(
+                domains=all_domains,
+                experiments=all_exps,
+                smoke=True,
+                seed=42,
+                cases_per_stratum=40,
+                llm_backend="mock",
+                lora_backend="soup",
+                lora_dry_run=True,
+                results_dir=str(res_dir),
+                artifacts_dir=str(art_dir),
+                resume=True,
+            )
+            runner2 = SpyRunner(
+                config=cfg_phase2,
+                model_client=MockLLMClient(ok_responder),
+            )
+            results2 = runner2.run_all()
+            self.assertEqual(set(results2.keys()), set(all_exps))
+
+            skipped_pairs = {
+                (ExperimentID.EXP1_SEQUENTIAL_RETENTION, d) for d in all_domains
+            } | {
+                (ExperimentID.EXP2_BELIEF_REVISION, d) for d in all_domains
+            } | {
+                (ExperimentID.EXP3_LITERAL_FIDELITY, "literature"),
+            }
+            executed_pair_keys = {(e, d) for e, d, _ in runner2.executed_pairs}
+            self.assertTrue(executed_pair_keys.isdisjoint(skipped_pairs))
+            self.assertEqual(len(executed_pair_keys), 11)  # 3 exp3 + 4 exp4 + 4 exp5
+
+            final_summary = json.loads((res_dir / "summary.json").read_text(encoding="utf-8"))
+            metrics_rows = final_summary["metrics"]
+            # exp1(8) + exp2(8) + exp3(8) + exp4(12) + exp5(8) = 44 rows across 20 pairs
+            self.assertEqual(len(metrics_rows), 44)
+            unique_triples = {
+                (r["experiment_id"], r["domain"], r["system_name"]) for r in metrics_rows
+            }
+            self.assertEqual(len(unique_triples), 44)
+            unique_pairs = {(r["experiment_id"], r["domain"]) for r in metrics_rows}
+            self.assertEqual(len(unique_pairs), 20)
+
+            with (res_dir / "summary.csv").open("r", encoding="utf-8") as handle:
+                csv_rows = list(csv.DictReader(handle))
+            self.assertEqual(len(csv_rows), 44)
+            self.assertEqual(
+                {(r["experiment_id"], r["domain"], r["system_name"]) for r in csv_rows},
+                unique_triples,
+            )
+
+            diag = final_summary["diagnostics"]
+            self.assertEqual(set(diag["details"].keys()), {e.value for e in all_exps})
+            total_diag_entries = sum(len(v) for v in diag["details"].values())
+            self.assertEqual(total_diag_entries, 28)  # 4*1 + 4*1 + 4*1 + 4*3 + 4*1
+            self.assertEqual(
+                diag["total_truncated_thoughts"],
+                diag["eval_truncated_thoughts"]
+                + diag["wake_truncated_thoughts"]
+                + diag["sleep_truncated_thoughts"],
+            )
+
+    def test_runner_resume_handles_partial_pairs_config_mismatch_and_subset_merge(self) -> None:
+        def ok_responder(prompt: str, context: tuple[str, ...]) -> str:
+            if prompt.startswith("SLEEP_CONSOLIDATION_EXTRACT_JSON"):
+                return "not-json-trigger-fallback"
+            return "0"
+
+        class CountingRunner(NOXExperimentRunner):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.cll_calls: list[tuple[ExperimentID, str, str]] = []
+                self.lora_calls: list[tuple[ExperimentID, str]] = []
+
+            def _run_cll_condition(self, **kwargs):
+                self.cll_calls.append(
+                    (kwargs["experiment_id"], kwargs["domain"], kwargs["system_name"])
+                )
+                return super()._run_cll_condition(**kwargs)
+
+            def _run_lora_condition(self, **kwargs):
+                self.lora_calls.append((kwargs["experiment_id"], kwargs["domain"]))
+                return super()._run_lora_condition(**kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            res_dir = Path(tmp_dir) / "results"
+            art_dir = Path(tmp_dir) / "artifacts"
+
+            # 1. Seed summary.json with exp1(math) complete and exp4(math) partial (missing 1 trigger)
+            seed_cfg = ExperimentRunConfig(
+                domains=("math",),
+                experiments=(
+                    ExperimentID.EXP1_SEQUENTIAL_RETENTION,
+                    ExperimentID.EXP4_TRIGGER_EFFICIENCY,
+                ),
+                smoke=True,
+                seed=42,
+                cases_per_stratum=40,
+                llm_backend="mock",
+                lora_backend="soup",
+                lora_dry_run=True,
+                results_dir=str(res_dir),
+                artifacts_dir=str(art_dir),
+                resume=False,
+            )
+            CountingRunner(config=seed_cfg, model_client=MockLLMClient(ok_responder)).run_all()
+
+            summary_path = res_dir / "summary.json"
+            payload = json.loads(summary_path.read_text(encoding="utf-8"))
+            # Drop lora_sft from exp1(math) and drop last trigger from exp4(math)
+            payload["metrics"] = [
+                m
+                for m in payload["metrics"]
+                if not (
+                    (m["experiment_id"] == ExperimentID.EXP1_SEQUENTIAL_RETENTION.value and m["system_name"] == "lora_sft")
+                    or (m["experiment_id"] == ExperimentID.EXP4_TRIGGER_EFFICIENCY.value and m["system_name"] == "cll_trigger_round_boundary")
+                )
+            ]
+            summary_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            # Resume should re-run BOTH incomplete pairs cleanly without duplicates
+            resume_cfg = ExperimentRunConfig(
+                domains=("math",),
+                experiments=(
+                    ExperimentID.EXP1_SEQUENTIAL_RETENTION,
+                    ExperimentID.EXP4_TRIGGER_EFFICIENCY,
+                ),
+                smoke=True,
+                seed=42,
+                cases_per_stratum=40,
+                llm_backend="mock",
+                lora_backend="soup",
+                lora_dry_run=True,
+                results_dir=str(res_dir),
+                artifacts_dir=str(art_dir),
+                resume=True,
+            )
+            r_partial = CountingRunner(config=resume_cfg, model_client=MockLLMClient(ok_responder))
+            r_partial.run_all()
+            self.assertEqual(len(r_partial.cll_calls), 4)  # 1 for exp1 + 3 for exp4
+            self.assertEqual(len(r_partial.lora_calls), 1)
+            merged_payload = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(merged_payload["metrics"]), 5)  # 2 for exp1 + 3 for exp4
+
+            # 2. Config mismatch (seed=99) must refuse skip and re-run all
+            mismatch_cfg = ExperimentRunConfig(
+                domains=("math",),
+                experiments=(ExperimentID.EXP1_SEQUENTIAL_RETENTION,),
+                smoke=True,
+                seed=99,
+                cases_per_stratum=40,
+                llm_backend="mock",
+                lora_backend="soup",
+                lora_dry_run=True,
+                results_dir=str(res_dir),
+                artifacts_dir=str(art_dir),
+                resume=True,
+            )
+            r_mismatch = CountingRunner(config=mismatch_cfg, model_client=MockLLMClient(ok_responder))
+            with self.assertLogs("nox.runner", level="WARNING") as cm:
+                r_mismatch.run_all()
+            self.assertIn("config mismatch", "\n".join(cm.output).casefold())
+            self.assertEqual(len(r_mismatch.cll_calls), 1)
+            self.assertEqual(len(r_mismatch.lora_calls), 1)
+
+            # 3. Subset resume preserves already completed exp1(math, seed=99) while adding exp3(math, seed=99)
+            subset_cfg = ExperimentRunConfig(
+                domains=("math",),
+                experiments=(ExperimentID.EXP3_LITERAL_FIDELITY,),
+                smoke=True,
+                seed=99,
+                cases_per_stratum=40,
+                llm_backend="mock",
+                lora_backend="soup",
+                lora_dry_run=True,
+                results_dir=str(res_dir),
+                artifacts_dir=str(art_dir),
+                resume=True,
+            )
+            r_subset = CountingRunner(config=subset_cfg, model_client=MockLLMClient(ok_responder))
+            r_subset.run_all()
+            subset_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(subset_summary["metrics"]), 4)  # exp1(2) + exp3(2)
+            self.assertEqual(
+                {(m["experiment_id"], m["domain"], m["system_name"]) for m in subset_summary["metrics"]},
+                {
+                    ("exp1_sequential_retention", "math", "cll"),
+                    ("exp1_sequential_retention", "math", "lora_sft"),
+                    ("exp3_literal_fidelity", "math", "cll"),
+                    ("exp3_literal_fidelity", "math", "lora_sft"),
+                },
             )
 
 
