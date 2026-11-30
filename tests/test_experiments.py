@@ -8,6 +8,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from baselines.interfaces import LoRASFTConfig
+from baselines.lora_sft import SoupMLXLoRABaseline
 from data.interfaces import RoundSample
 from experiments.interfaces import EvalRecord, ExperimentID, ExperimentMetrics, MetricCategory
 from experiments.metrics import (
@@ -28,8 +30,10 @@ from experiments.runner import (
     EXPERIMENT_PROFILES,
     ExperimentRunConfig,
     NOXExperimentRunner,
+    main as runner_main,
     parse_domains,
     parse_experiment_ids,
+    parse_systems,
 )
 from loop.llm import MLXLocalClient, MockLLMClient, parse_gemma_output
 from loop.sleep import SleepStage
@@ -1011,6 +1015,182 @@ class TestNOXExperimentRunner(unittest.TestCase):
                     ("exp3_literal_fidelity", "math", "lora_sft"),
                 },
             )
+
+    def test_parse_systems_and_run_config_defaults_and_exp_budgets(self) -> None:
+        self.assertEqual(parse_systems("all"), ("cll", "lora_sft"))
+        self.assertEqual(parse_systems("cll"), ("cll",))
+        self.assertEqual(parse_systems("lora_sft"), ("lora_sft",))
+        self.assertEqual(parse_systems("lora_sft,cll,lora_sft"), ("lora_sft", "cll"))
+        with self.assertRaises(ValueError):
+            parse_systems("unknown")
+        with self.assertRaises(ValueError):
+            parse_systems(" , ")
+
+        default_cfg = ExperimentRunConfig()
+        self.assertEqual(default_cfg.lora_rank, 8)
+        self.assertAlmostEqual(default_cfg.lora_alpha, 16.0)
+        self.assertEqual(default_cfg.lora_epochs, 10)
+        self.assertAlmostEqual(default_cfg.lora_lr, 3e-4)
+        self.assertEqual(default_cfg.lora_grad_accum, 1)
+        self.assertEqual(default_cfg.systems, ("cll", "lora_sft"))
+
+        seen_lora_cfgs: list[tuple[ExperimentID, LoRASFTConfig]] = []
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            res_dir = Path(tmp_dir) / "results"
+            art_dir = Path(tmp_dir) / "artifacts"
+            cfg = ExperimentRunConfig(
+                domains=("math",),
+                experiments=(
+                    ExperimentID.EXP1_SEQUENTIAL_RETENTION,
+                    ExperimentID.EXP2_BELIEF_REVISION,
+                    ExperimentID.EXP3_LITERAL_FIDELITY,
+                    ExperimentID.EXP5_LORA_VS_CLL_COMPUTE,
+                ),
+                smoke=True,
+                llm_backend="mock",
+                lora_backend="soup",
+                lora_dry_run=True,
+                systems=("lora_sft",),
+                results_dir=str(res_dir),
+                artifacts_dir=str(art_dir),
+            )
+
+            def factory(lcfg: LoRASFTConfig) -> SoupMLXLoRABaseline:
+                # Infer experiment from adapter_output_dir path
+                for exp_id in cfg.experiments:
+                    if exp_id.value in lcfg.adapter_output_dir:
+                        seen_lora_cfgs.append((exp_id, lcfg))
+                        break
+                return SoupMLXLoRABaseline(lcfg, inference_client=MockLLMClient(default_response="0"))
+
+            runner = NOXExperimentRunner(config=cfg, lora_baseline_factory=factory)
+            runner.run_all()
+
+            by_exp = dict(seen_lora_cfgs)
+            for exp_id in (
+                ExperimentID.EXP1_SEQUENTIAL_RETENTION,
+                ExperimentID.EXP2_BELIEF_REVISION,
+                ExperimentID.EXP3_LITERAL_FIDELITY,
+            ):
+                self.assertEqual(by_exp[exp_id].lora_rank, 8)
+                self.assertAlmostEqual(by_exp[exp_id].lora_alpha, 16.0)
+                self.assertEqual(by_exp[exp_id].epochs, 10)
+                self.assertAlmostEqual(by_exp[exp_id].learning_rate, 3e-4)
+                self.assertEqual(by_exp[exp_id].gradient_accumulation_steps, 1)
+
+            exp5_cfg = by_exp[ExperimentID.EXP5_LORA_VS_CLL_COMPUTE]
+            self.assertEqual(exp5_cfg.lora_rank, 16)
+            self.assertAlmostEqual(exp5_cfg.lora_alpha, 32.0)
+            self.assertEqual(exp5_cfg.epochs, 20)
+            self.assertAlmostEqual(exp5_cfg.learning_rate, 3e-4)
+            self.assertEqual(exp5_cfg.gradient_accumulation_steps, 1)
+
+    def test_systems_filtering_and_cli_flags_and_resume_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            res_dir = Path(tmp_dir) / "results"
+            art_dir = Path(tmp_dir) / "artifacts"
+
+            # 1. CLI main() with --systems lora_sft --lora-lr 0.00025
+            rc = runner_main(
+                [
+                    "--smoke",
+                    "--domain",
+                    "math",
+                    "--exp",
+                    "exp1,exp4",
+                    "--backend",
+                    "mock",
+                    "--lora-dry-run",
+                    "--lora-lr",
+                    "0.00025",
+                    "--systems",
+                    "lora_sft",
+                    "--results-dir",
+                    str(res_dir),
+                    "--artifacts-dir",
+                    str(art_dir),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            summary = json.loads((res_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertAlmostEqual(summary["config"]["lora_lr"], 0.00025)
+            self.assertEqual(summary["config"]["systems"], ["lora_sft"])
+            self.assertEqual(
+                [(m["experiment_id"], m["system_name"]) for m in summary["metrics"]],
+                [("exp1_sequential_retention", "lora_sft")],
+            )
+            logs_dir = res_dir / "logs"
+            self.assertTrue((logs_dir / "exp1_sequential_retention_math_lora_sft.jsonl").exists())
+            self.assertFalse((logs_dir / "exp1_sequential_retention_math_cll.jsonl").exists())
+            # Verify exp4 produced no logs when systems=("lora_sft",)
+            self.assertEqual(list(logs_dir.glob("exp4_*")), [])
+
+            # 2. Resume with --systems cll on matching config preserves existing lora_sft metric
+            rc_cll = runner_main(
+                [
+                    "--smoke",
+                    "--domain",
+                    "math",
+                    "--exp",
+                    "exp1",
+                    "--backend",
+                    "mock",
+                    "--lora-dry-run",
+                    "--lora-lr",
+                    "0.00025",
+                    "--systems",
+                    "cll",
+                    "--resume",
+                    "--results-dir",
+                    str(res_dir),
+                    "--artifacts-dir",
+                    str(art_dir),
+                ]
+            )
+            self.assertEqual(rc_cll, 0)
+            merged_summary = json.loads((res_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                {(m["experiment_id"], m["domain"], m["system_name"]) for m in merged_summary["metrics"]},
+                {
+                    ("exp1_sequential_retention", "math", "cll"),
+                    ("exp1_sequential_retention", "math", "lora_sft"),
+                },
+            )
+            self.assertTrue((logs_dir / "exp1_sequential_retention_math_cll.jsonl").exists())
+
+            # 3. Resume with mismatched --lora-lr must NOT skip completed pairs
+            mismatch_cfg = ExperimentRunConfig(
+                domains=("math",),
+                experiments=(ExperimentID.EXP1_SEQUENTIAL_RETENTION,),
+                smoke=True,
+                llm_backend="mock",
+                lora_dry_run=True,
+                lora_lr=3e-4,
+                systems=("lora_sft",),
+                results_dir=str(res_dir),
+                artifacts_dir=str(art_dir),
+                resume=True,
+            )
+
+            class CountingLoraRunner(NOXExperimentRunner):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self.lora_runs = 0
+
+                def _run_lora_condition(self, **kwargs):
+                    self.lora_runs += 1
+                    return super()._run_lora_condition(**kwargs)
+
+            r_mismatch = CountingLoraRunner(
+                config=mismatch_cfg,
+                model_client=MockLLMClient(default_response="0"),
+            )
+            with self.assertLogs("nox.runner", level="WARNING") as cm:
+                r_mismatch.run_all()
+            self.assertIn("config mismatch", "\n".join(cm.output).casefold())
+            self.assertIn("lora_lr", "\n".join(cm.output))
+            self.assertEqual(r_mismatch.lora_runs, 1)
 
 
 if __name__ == "__main__":

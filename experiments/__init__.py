@@ -29,6 +29,7 @@ from experiments.runner import (
     NOXExperimentRunner,
     parse_domains,
     parse_experiment_ids,
+    parse_systems,
     select_aligned_smoke_splits,
 )
 
@@ -52,6 +53,7 @@ __all__ = [
     "normalize_math_formula",
     "parse_domains",
     "parse_experiment_ids",
+    "parse_systems",
     "score_conflict_revision",
     "score_eval_record",
     "score_literal",

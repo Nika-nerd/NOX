@@ -79,6 +79,31 @@ def _find_adapter_dir(output_dir: Path) -> Path:
     return output_dir
 
 
+def _resolve_resume_adapter_file(resume_adapter_path: str) -> Path:
+    target = Path(resume_adapter_path)
+    if target.is_file():
+        return target
+    if target.is_dir():
+        candidate = _find_adapter_dir(target) / "adapters.safetensors"
+        if candidate.is_file():
+            return candidate
+    return target
+
+
+def _format_sft_prompt(sample: RoundSample, *, include_sample_id_prefix: bool) -> str:
+    if not include_sample_id_prefix:
+        return sample.prompt
+    has_sample_id = sample.sample_id in sample.prompt
+    has_supersedes = not sample.supersedes_id or sample.supersedes_id in sample.prompt
+    if has_sample_id and has_supersedes:
+        return sample.prompt
+    if sample.is_revision and sample.supersedes_id:
+        prefix = f"[{sample.sample_id} | обновление для {sample.supersedes_id}]"
+    else:
+        prefix = f"[{sample.sample_id}]"
+    return f"{prefix} {sample.prompt}"
+
+
 class SoupMLXLoRABaseline(LoRASFTBaseline):
     """LoRA SFT baseline wrapper invoking soup-cli / MLX with configurable rank, epochs, and dry-run."""
 
@@ -107,16 +132,20 @@ class SoupMLXLoRABaseline(LoRASFTBaseline):
                 raise ValueError(
                     f"samples[{idx}] must be a RoundSample, got {type(sample).__name__}"
                 )
+            formatted_prompt = _format_sft_prompt(
+                sample,
+                include_sample_id_prefix=self.config.include_sample_id_prefix,
+            )
             if self.config.jsonl_format == "messages":
                 record: dict[str, object] = {
                     "messages": [
-                        {"role": "user", "content": sample.prompt},
+                        {"role": "user", "content": formatted_prompt},
                         {"role": "assistant", "content": sample.expected_answer},
                     ]
                 }
             else:
                 record = {
-                    "prompt": sample.prompt,
+                    "prompt": formatted_prompt,
                     "completion": sample.expected_answer,
                 }
             if self.config.include_metadata:
@@ -161,12 +190,20 @@ class SoupMLXLoRABaseline(LoRASFTBaseline):
             f"  epochs: {self.config.epochs}",
             f"  lr: {self.config.learning_rate}",
             f"  batch_size: {self.config.batch_size}",
+            f"  gradient_accumulation_steps: {self.config.gradient_accumulation_steps}",
+            f"  warmup_ratio: {self.config.warmup_ratio}",
+            f"  logging_steps: {self.config.logging_steps}",
             f"  quantization: {_yaml_quote(self.config.quantization)}",
             "  lora:",
             f"    r: {self.config.lora_rank}",
             f"    alpha: {alpha_val}",
-            f"output: {_yaml_quote(abs_output)}",
+            f"    dropout: {self.config.lora_dropout}",
         ]
+        if self.config.target_modules:
+            yaml_lines.append("    target_modules:")
+            for mod in self.config.target_modules:
+                yaml_lines.append(f"      - {_yaml_quote(mod)}")
+        yaml_lines.append(f"output: {_yaml_quote(abs_output)}")
         target = config_path or (adapter_dir / "soup.yaml")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("\n".join(yaml_lines) + "\n", encoding="utf-8")
@@ -218,9 +255,7 @@ class SoupMLXLoRABaseline(LoRASFTBaseline):
                 "--yes",
             ]
             if resume_adapter_path:
-                resume_target = Path(resume_adapter_path)
-                if resume_target.is_dir() and (resume_target / "adapters.safetensors").exists():
-                    resume_target = resume_target / "adapters.safetensors"
+                resume_target = _resolve_resume_adapter_file(resume_adapter_path)
                 cmd.extend(["--resume", str(resume_target)])
             return tuple(cmd)
 
@@ -250,7 +285,8 @@ class SoupMLXLoRABaseline(LoRASFTBaseline):
             str(self.config.lora_alpha),
         ]
         if resume_adapter_path:
-            cmd.extend(["--resume-adapter-file", resume_adapter_path])
+            resume_target = _resolve_resume_adapter_file(resume_adapter_path)
+            cmd.extend(["--resume-adapter-file", str(resume_target)])
         return tuple(cmd)
 
     def _count_valid_jsonl_records(self, dataset_path: str) -> int:
@@ -291,6 +327,12 @@ class SoupMLXLoRABaseline(LoRASFTBaseline):
         config_path: str | None = None
         if self.config.backend in ("soup", "soup-cli"):
             config_path = self.write_soup_config(dataset_path, adapter_dir)
+            if not effective_dry_run and resume_adapter_path:
+                resolved_resume = _resolve_resume_adapter_file(resume_adapter_path)
+                if not resolved_resume.is_file():
+                    raise FileNotFoundError(
+                        f"Resume adapter file not found: {resolved_resume}"
+                    )
 
         command = self.build_train_command(
             dataset_path,
@@ -314,8 +356,12 @@ class SoupMLXLoRABaseline(LoRASFTBaseline):
                 "train_samples": train_samples,
                 "lora_rank": self.config.lora_rank,
                 "lora_alpha": self.config.lora_alpha,
+                "lora_dropout": self.config.lora_dropout,
+                "target_modules": list(self.config.target_modules),
                 "epochs": self.config.epochs,
                 "batch_size": self.config.batch_size,
+                "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
+                "warmup_ratio": self.config.warmup_ratio,
                 "learning_rate": self.config.learning_rate,
                 "resume_adapter_path": resume_adapter_path,
                 "command": list(command),
@@ -338,6 +384,8 @@ class SoupMLXLoRABaseline(LoRASFTBaseline):
                 stdout="dry_run",
                 stderr="",
                 config_path=config_path,
+                learning_rate=self.config.learning_rate,
+                gradient_accumulation_steps=self.config.gradient_accumulation_steps,
             )
 
         exec_result = self._command_runner(command)
@@ -366,6 +414,8 @@ class SoupMLXLoRABaseline(LoRASFTBaseline):
             stdout=exec_result.stdout,
             stderr=exec_result.stderr,
             config_path=config_path,
+            learning_rate=self.config.learning_rate,
+            gradient_accumulation_steps=self.config.gradient_accumulation_steps,
         )
 
     def predict(self, prompt: str, adapter_path: str | None = None) -> str:
@@ -373,6 +423,19 @@ class SoupMLXLoRABaseline(LoRASFTBaseline):
             return self._inference_client.predict(prompt)
         if self.config.dry_run:
             return f"[DRY_RUN:{self.config.model_name}|adapter={adapter_path}] {prompt[:80]}"
+
+        if adapter_path is not None:
+            adapter_dir = Path(adapter_path)
+            if not adapter_dir.is_dir():
+                raise FileNotFoundError(
+                    f"LoRA adapter directory does not exist: {adapter_dir}"
+                )
+            for required_name in ("adapter_config.json", "adapters.safetensors"):
+                required_file = adapter_dir / required_name
+                if not required_file.is_file():
+                    raise FileNotFoundError(
+                        f"LoRA adapter directory {adapter_dir} is missing required file: {required_name}"
+                    )
 
         resolved_model = resolve_mlx_model_name(self.config.model_name)
         cache_key = (resolved_model, adapter_path)

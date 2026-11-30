@@ -13,6 +13,16 @@ _SUPPORTED_BACKENDS = frozenset({"mlx", "soup", "soup-cli"})
 _SUPPORTED_FORMATS = frozenset({"messages", "prompt_completion"})
 _SUPPORTED_QUANTIZATIONS = frozenset({"none", "4bit", "8bit"})
 
+DEFAULT_LORA_TARGET_MODULES: tuple[str, ...] = (
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "mlp.gate_proj",
+    "mlp.up_proj",
+    "mlp.down_proj",
+)
+
 
 @dataclass(frozen=True, slots=True)
 class LoRASFTConfig:
@@ -23,11 +33,11 @@ class LoRASFTConfig:
     soup_cli_bin: str = "soup"
     lora_rank: int = 8
     lora_alpha: float = 16.0
-    learning_rate: float = 1e-4
+    learning_rate: float = 3e-4
     num_iters: int = 200
     batch_size: int = 2
     adapter_output_dir: str = "artifacts/lora_adapters"
-    epochs: int = 3
+    epochs: int = 10
     dry_run: bool = False
     jsonl_format: str = "messages"
     mlx_python_bin: str = "python3"
@@ -35,6 +45,12 @@ class LoRASFTConfig:
     val_split: float = 0.0
     max_tokens: int = 1024
     include_metadata: bool = False
+    gradient_accumulation_steps: int = 1
+    warmup_ratio: float = 0.05
+    lora_dropout: float = 0.0
+    logging_steps: int = 5
+    target_modules: tuple[str, ...] = DEFAULT_LORA_TARGET_MODULES
+    include_sample_id_prefix: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.model_name, str) or self.model_name.strip() == "":
@@ -61,6 +77,8 @@ class LoRASFTConfig:
             ("batch_size", self.batch_size),
             ("epochs", self.epochs),
             ("max_tokens", self.max_tokens),
+            ("gradient_accumulation_steps", self.gradient_accumulation_steps),
+            ("logging_steps", self.logging_steps),
         ):
             if isinstance(val, bool) or not isinstance(val, int) or val < 1:
                 raise ValueError(f"{name} must be an int >= 1, got {val!r}")
@@ -73,15 +91,26 @@ class LoRASFTConfig:
             fval = float(val)
             if not math.isfinite(fval) or fval <= 0.0:
                 raise ValueError(f"{name} must be finite and > 0.0, got {val!r}")
-        if isinstance(self.val_split, bool) or not isinstance(self.val_split, (int, float)):
-            raise ValueError("val_split must be a float in [0.0, 0.5)")
-        vsplit = float(self.val_split)
-        if not math.isfinite(vsplit) or vsplit < 0.0 or vsplit >= 0.5:
-            raise ValueError(f"val_split must be in [0.0, 0.5), got {vsplit!r}")
+        for name, val in (
+            ("val_split", self.val_split),
+            ("warmup_ratio", self.warmup_ratio),
+            ("lora_dropout", self.lora_dropout),
+        ):
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f"{name} must be a float in [0.0, 0.5)")
+            fval = float(val)
+            if not math.isfinite(fval) or fval < 0.0 or fval >= 0.5:
+                raise ValueError(f"{name} must be in [0.0, 0.5), got {fval!r}")
+        if not isinstance(self.target_modules, tuple) or any(
+            not isinstance(m, str) or m.strip() == "" for m in self.target_modules
+        ):
+            raise ValueError("target_modules must be a tuple of non-empty strings")
         if not isinstance(self.dry_run, bool):
             raise ValueError("dry_run must be a bool")
         if not isinstance(self.include_metadata, bool):
             raise ValueError("include_metadata must be a bool")
+        if not isinstance(self.include_sample_id_prefix, bool):
+            raise ValueError("include_sample_id_prefix must be a bool")
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +138,8 @@ class LoRATrainResult:
     stdout: str = ""
     stderr: str = ""
     config_path: str | None = None
+    learning_rate: float | None = None
+    gradient_accumulation_steps: int = 1
 
 
 class LoRASFTBaseline(Protocol):

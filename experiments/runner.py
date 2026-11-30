@@ -59,6 +59,7 @@ EXPERIMENT_ALIASES: dict[str, ExperimentID] = {
 }
 
 _ALL_DOMAINS = tuple(topic.value for topic in StratumTopic)
+_ALL_SYSTEMS = ("cll", "lora_sft")
 _LOGGER = logging.getLogger("nox.runner")
 _EXP4_TRIGGER_SYSTEMS = (
     "cll_trigger_max_episodes",
@@ -75,21 +76,29 @@ _RESUME_COMPATIBILITY_KEYS = (
     "sleep_max_tokens",
     "eval_max_tokens",
     "lora_rank",
+    "lora_alpha",
     "lora_epochs",
+    "lora_lr",
+    "lora_grad_accum",
     "lora_dry_run",
 )
 
 
-def _expected_systems_for_experiment(experiment_id: ExperimentID) -> tuple[str, ...]:
+def _expected_systems_for_experiment(
+    experiment_id: ExperimentID,
+    systems: Sequence[str] = _ALL_SYSTEMS,
+) -> tuple[str, ...]:
     if experiment_id == ExperimentID.EXP4_TRIGGER_EFFICIENCY:
-        return _EXP4_TRIGGER_SYSTEMS
-    return ("cll", "lora_sft")
+        return _EXP4_TRIGGER_SYSTEMS if "cll" in systems else ()
+    return tuple(sys_name for sys_name in _ALL_SYSTEMS if sys_name in systems)
 
 
 @dataclass(frozen=True, slots=True)
 class _ResumeState:
     completed_metrics: dict[tuple[ExperimentID, str], list[ExperimentMetrics]]
     completed_diags: dict[tuple[ExperimentID, str], list[dict[str, Any]]]
+    preserved_metrics: dict[tuple[ExperimentID, str], list[ExperimentMetrics]]
+    preserved_diags: dict[tuple[ExperimentID, str], list[dict[str, Any]]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,6 +216,23 @@ def parse_domains(raw: str) -> tuple[str, ...]:
     return tuple(items)
 
 
+def parse_systems(raw: str) -> tuple[str, ...]:
+    if raw.strip().casefold() == "all":
+        return _ALL_SYSTEMS
+    items: list[str] = []
+    for part in raw.split(","):
+        key = part.strip().casefold()
+        if not key:
+            continue
+        if key not in _ALL_SYSTEMS:
+            raise ValueError(f"Unknown system {part!r}; expected one of {_ALL_SYSTEMS} or 'all'")
+        if key not in items:
+            items.append(key)
+    if not items:
+        raise ValueError("At least one system must be specified")
+    return tuple(items)
+
+
 @dataclass(frozen=True, slots=True)
 class ExperimentRunConfig:
     """Configuration controlling domains, experiments, smoke slicing, token budgets, and outputs."""
@@ -224,14 +250,38 @@ class ExperimentRunConfig:
     wake_max_tokens: int = 1536
     sleep_max_tokens: int = 4096
     eval_max_tokens: int = 1536
-    lora_rank: int = 4
-    lora_epochs: int = 1
+    lora_rank: int = 8
+    lora_alpha: float = 16.0
+    lora_epochs: int = 10
+    lora_lr: float = 3e-4
     lora_batch_size: int = 2
+    lora_grad_accum: int = 1
     lora_backend: str = "soup"
     lora_dry_run: bool = False
+    systems: tuple[str, ...] = _ALL_SYSTEMS
     results_dir: str = "results"
     artifacts_dir: str = "artifacts/experiments"
     resume: bool = False
+
+    def __post_init__(self) -> None:
+        for name, val in (
+            ("lora_rank", self.lora_rank),
+            ("lora_epochs", self.lora_epochs),
+            ("lora_batch_size", self.lora_batch_size),
+            ("lora_grad_accum", self.lora_grad_accum),
+        ):
+            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                raise ValueError(f"{name} must be an int >= 1, got {val!r}")
+        for name, val in (
+            ("lora_alpha", self.lora_alpha),
+            ("lora_lr", self.lora_lr),
+        ):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) <= 0.0:
+                raise ValueError(f"{name} must be a positive float, got {val!r}")
+        if not self.systems or any(s not in _ALL_SYSTEMS for s in self.systems):
+            raise ValueError(
+                f"systems must be a non-empty subset of {_ALL_SYSTEMS}, got {self.systems!r}"
+            )
 
 
 def select_aligned_smoke_splits(
@@ -412,33 +462,36 @@ class NOXExperimentRunner(ExperimentRunner):
             "sleep_max_tokens": self.config.sleep_max_tokens,
             "eval_max_tokens": self.config.eval_max_tokens,
             "lora_rank": self.config.lora_rank,
+            "lora_alpha": self.config.lora_alpha,
             "lora_epochs": self.config.lora_epochs,
+            "lora_lr": self.config.lora_lr,
+            "lora_grad_accum": self.config.lora_grad_accum,
             "lora_dry_run": self.config.lora_dry_run,
         }
 
     def _load_resume_state(self) -> _ResumeState:
         if not self.config.resume:
-            return _ResumeState({}, {})
+            return _ResumeState({}, {}, {}, {})
 
         summary_path = Path(self.config.results_dir) / "summary.json"
         if not summary_path.exists():
             _LOGGER.info("Resume requested, but %s does not exist; starting fresh", summary_path)
-            return _ResumeState({}, {})
+            return _ResumeState({}, {}, {}, {})
 
         try:
             payload = json.loads(summary_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             _LOGGER.warning("Failed to read %s for resume (%s); starting fresh", summary_path, exc)
-            return _ResumeState({}, {})
+            return _ResumeState({}, {}, {}, {})
 
         if not isinstance(payload, dict):
             _LOGGER.warning("Invalid summary.json structure in %s; starting fresh", summary_path)
-            return _ResumeState({}, {})
+            return _ResumeState({}, {}, {}, {})
 
         saved_cfg = payload.get("config")
         if not isinstance(saved_cfg, dict):
             _LOGGER.warning("Missing config block in %s; starting fresh", summary_path)
-            return _ResumeState({}, {})
+            return _ResumeState({}, {}, {}, {})
 
         current_cfg = self._resume_config_snapshot()
         mismatches = [
@@ -451,12 +504,12 @@ class NOXExperimentRunner(ExperimentRunner):
                 "Resume config mismatch on %s (saved vs current); starting fresh without skipping",
                 mismatches,
             )
-            return _ResumeState({}, {})
+            return _ResumeState({}, {}, {}, {})
 
         raw_metrics = payload.get("metrics", [])
         if not isinstance(raw_metrics, list):
             _LOGGER.warning("Invalid metrics list in %s; starting fresh", summary_path)
-            return _ResumeState({}, {})
+            return _ResumeState({}, {}, {}, {})
 
         metrics_by_pair: dict[tuple[ExperimentID, str], dict[str, ExperimentMetrics]] = {}
         for item in raw_metrics:
@@ -492,9 +545,20 @@ class NOXExperimentRunner(ExperimentRunner):
         logs_root = Path(self.config.results_dir) / "logs"
         completed_metrics: dict[tuple[ExperimentID, str], list[ExperimentMetrics]] = {}
         completed_diags: dict[tuple[ExperimentID, str], list[dict[str, Any]]] = {}
+        preserved_metrics: dict[tuple[ExperimentID, str], list[ExperimentMetrics]] = {}
+        preserved_diags: dict[tuple[ExperimentID, str], list[dict[str, Any]]] = {}
         for pair_key, sys_map in metrics_by_pair.items():
             exp_id, domain = pair_key
-            expected_systems = _expected_systems_for_experiment(exp_id)
+            preserved_metrics[pair_key] = [
+                m for m in sys_map.values() if m.total_eval_samples > 0
+            ]
+            pair_diag_map = diags_by_pair.get(pair_key, {})
+            if pair_diag_map:
+                preserved_diags[pair_key] = list(pair_diag_map.values())
+
+            expected_systems = _expected_systems_for_experiment(exp_id, self.config.systems)
+            if not expected_systems:
+                continue
             if not all(
                 sys_name in sys_map and sys_map[sys_name].total_eval_samples > 0
                 for sys_name in expected_systems
@@ -518,7 +582,6 @@ class NOXExperimentRunner(ExperimentRunner):
                     missing_logs,
                 )
             completed_metrics[pair_key] = [sys_map[sys_name] for sys_name in expected_systems]
-            pair_diag_map = diags_by_pair.get(pair_key, {})
             completed_diags[pair_key] = [
                 pair_diag_map[(domain, sys_name)]
                 for sys_name in expected_systems
@@ -530,16 +593,22 @@ class NOXExperimentRunner(ExperimentRunner):
             len(completed_metrics),
             summary_path,
         )
-        return _ResumeState(completed_metrics=completed_metrics, completed_diags=completed_diags)
+        return _ResumeState(
+            completed_metrics=completed_metrics,
+            completed_diags=completed_diags,
+            preserved_metrics=preserved_metrics,
+            preserved_diags=preserved_diags,
+        )
 
     def _get_or_create_client(self) -> ModelInferenceClient:
         if self._injected_model_client is not None:
             return self._injected_model_client
-        return create_local_client(
-            self.config.llm_backend,
-            model_id=self.config.model_name,
-            max_tokens=self.config.wake_max_tokens,
-        )
+        kwargs: dict[str, Any] = {"model_id": self.config.model_name}
+        if self.config.llm_backend == "mlx":
+            kwargs["max_tokens"] = self.config.wake_max_tokens
+        elif self.config.llm_backend == "ollama":
+            kwargs["num_predict"] = self.config.wake_max_tokens
+        return create_local_client(self.config.llm_backend, **kwargs)
 
     def _load_domain_splits(
         self,
@@ -828,12 +897,18 @@ class NOXExperimentRunner(ExperimentRunner):
         if self.lora_baseline is not None:
             baseline = self.lora_baseline
         else:
+            effective_rank = self.config.lora_rank * profile.lora_rank_scale
+            effective_alpha = self.config.lora_alpha * profile.lora_rank_scale
+            effective_epochs = self.config.lora_epochs * profile.lora_epochs_scale
             lora_cfg = LoRASFTConfig(
                 model_name=self.config.model_name,
                 backend=self.config.lora_backend,
-                lora_rank=self.config.lora_rank * profile.lora_rank_scale,
-                epochs=self.config.lora_epochs * profile.lora_epochs_scale,
+                lora_rank=effective_rank,
+                lora_alpha=effective_alpha,
+                learning_rate=self.config.lora_lr,
+                epochs=effective_epochs,
                 batch_size=self.config.lora_batch_size,
+                gradient_accumulation_steps=self.config.lora_grad_accum,
                 adapter_output_dir=str(exp_dir / "adapters"),
                 dry_run=self.config.lora_dry_run,
                 max_tokens=self.config.eval_max_tokens,
@@ -865,6 +940,9 @@ class NOXExperimentRunner(ExperimentRunner):
                 "round_index": 0,
                 "train_samples": res1.train_samples,
                 "lora_rank": res1.lora_rank,
+                "lora_alpha": baseline.config.lora_alpha,
+                "learning_rate": res1.learning_rate if res1.learning_rate is not None else baseline.config.learning_rate,
+                "gradient_accumulation_steps": res1.gradient_accumulation_steps,
                 "epochs": res1.epochs,
                 "adapter_path": res1.adapter_path,
                 "train_loss": res1.train_loss,
@@ -885,6 +963,9 @@ class NOXExperimentRunner(ExperimentRunner):
                 "round_index": 1,
                 "train_samples": res2.train_samples,
                 "lora_rank": res2.lora_rank,
+                "lora_alpha": baseline.config.lora_alpha,
+                "learning_rate": res2.learning_rate if res2.learning_rate is not None else baseline.config.learning_rate,
+                "gradient_accumulation_steps": res2.gradient_accumulation_steps,
                 "epochs": res2.epochs,
                 "adapter_path": res2.adapter_path,
                 "train_loss": res2.train_loss,
@@ -981,14 +1062,26 @@ class NOXExperimentRunner(ExperimentRunner):
     ) -> list[ExperimentMetrics]:
         if _resume_state is None and self.config.resume:
             _resume_state = self._load_resume_state()
-            self._preserved_metrics = dict(_resume_state.completed_metrics)
-            self._preserved_diags = dict(_resume_state.completed_diags)
+            self._preserved_metrics = dict(_resume_state.preserved_metrics)
+            self._preserved_diags = dict(_resume_state.preserved_diags)
 
         profile = EXPERIMENT_PROFILES[experiment_id]
         results_root = Path(self.config.results_dir)
         logs_root = results_root / "logs"
         all_metrics: list[ExperimentMetrics] = []
         exp_diags: list[dict[str, Any]] = []
+
+        if (
+            experiment_id == ExperimentID.EXP4_TRIGGER_EFFICIENCY
+            and "cll" not in self.config.systems
+        ):
+            _LOGGER.info(
+                "Skipping %s because 'cll' is not included in systems=%s",
+                experiment_id.value,
+                self.config.systems,
+            )
+            self._last_diagnostics[experiment_id.value] = exp_diags
+            return all_metrics
 
         for domain in self.config.domains:
             if (
@@ -1040,34 +1133,37 @@ class NOXExperimentRunner(ExperimentRunner):
                     self.save_summary(_results_map)
                 continue
 
-            client = self._get_or_create_client()
-            trigger = _build_trigger_for_profile(profile, smoke=self.config.smoke)
-            cll_m, cll_logs, cll_diag = self._run_cll_condition(
-                experiment_id=experiment_id,
-                profile=profile,
-                domain=domain,
-                system_name="cll",
-                r1=r1,
-                r2=r2,
-                test_slice=test_slice,
-                trigger=trigger,
-                client=client,
-            )
-            _release_mlx_memory(client)
-            _write_jsonl_log(logs_root / f"{experiment_id.value}_{domain}_cll.jsonl", cll_logs)
-            all_metrics.append(cll_m)
-            exp_diags.append({"domain": domain, "system": "cll", **cll_diag})
+            if "cll" in self.config.systems:
+                client = self._get_or_create_client()
+                trigger = _build_trigger_for_profile(profile, smoke=self.config.smoke)
+                cll_m, cll_logs, cll_diag = self._run_cll_condition(
+                    experiment_id=experiment_id,
+                    profile=profile,
+                    domain=domain,
+                    system_name="cll",
+                    r1=r1,
+                    r2=r2,
+                    test_slice=test_slice,
+                    trigger=trigger,
+                    client=client,
+                )
+                _release_mlx_memory(client)
+                _write_jsonl_log(logs_root / f"{experiment_id.value}_{domain}_cll.jsonl", cll_logs)
+                all_metrics.append(cll_m)
+                exp_diags.append({"domain": domain, "system": "cll", **cll_diag})
 
-            lora_m, lora_logs = self._run_lora_condition(
-                experiment_id=experiment_id,
-                profile=profile,
-                domain=domain,
-                r1=r1,
-                r2=r2,
-                test_slice=test_slice,
-            )
-            _write_jsonl_log(logs_root / f"{experiment_id.value}_{domain}_lora_sft.jsonl", lora_logs)
-            all_metrics.append(lora_m)
+            if "lora_sft" in self.config.systems:
+                lora_m, lora_logs = self._run_lora_condition(
+                    experiment_id=experiment_id,
+                    profile=profile,
+                    domain=domain,
+                    r1=r1,
+                    r2=r2,
+                    test_slice=test_slice,
+                )
+                _write_jsonl_log(logs_root / f"{experiment_id.value}_{domain}_lora_sft.jsonl", lora_logs)
+                all_metrics.append(lora_m)
+
             self._last_diagnostics[experiment_id.value] = list(exp_diags)
             if _results_map is not None:
                 _results_map[experiment_id] = list(all_metrics)
@@ -1079,8 +1175,8 @@ class NOXExperimentRunner(ExperimentRunner):
     def run_all(self) -> dict[ExperimentID, list[ExperimentMetrics]]:
         self._last_diagnostics = {}
         resume_state = self._load_resume_state()
-        self._preserved_metrics = dict(resume_state.completed_metrics)
-        self._preserved_diags = dict(resume_state.completed_diags)
+        self._preserved_metrics = dict(resume_state.preserved_metrics)
+        self._preserved_diags = dict(resume_state.preserved_diags)
         results: dict[ExperimentID, list[ExperimentMetrics]] = {}
         for exp_id in self.config.experiments:
             results[exp_id] = self.run_experiment(
@@ -1198,6 +1294,7 @@ class NOXExperimentRunner(ExperimentRunner):
             "config": {
                 "domains": config_domains,
                 "experiments": config_exps,
+                "systems": list(self.config.systems),
                 "smoke": self.config.smoke,
                 "seed": self.config.seed,
                 "cases_per_stratum": self.config.cases_per_stratum,
@@ -1207,7 +1304,10 @@ class NOXExperimentRunner(ExperimentRunner):
                 "sleep_max_tokens": self.config.sleep_max_tokens,
                 "eval_max_tokens": self.config.eval_max_tokens,
                 "lora_rank": self.config.lora_rank,
+                "lora_alpha": self.config.lora_alpha,
                 "lora_epochs": self.config.lora_epochs,
+                "lora_lr": self.config.lora_lr,
+                "lora_grad_accum": self.config.lora_grad_accum,
                 "lora_dry_run": self.config.lora_dry_run,
             },
             "diagnostics": {
@@ -1271,10 +1371,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--wake-max-tokens", type=int, default=1536)
     parser.add_argument("--sleep-max-tokens", type=int, default=4096)
     parser.add_argument("--eval-max-tokens", type=int, default=1536)
-    parser.add_argument("--lora-rank", type=int, default=4)
-    parser.add_argument("--lora-epochs", type=int, default=1)
+    parser.add_argument("--lora-rank", type=int, default=8)
+    parser.add_argument("--lora-alpha", type=float, default=16.0)
+    parser.add_argument("--lora-epochs", type=int, default=10)
+    parser.add_argument("--lora-lr", type=float, default=3e-4)
+    parser.add_argument("--lora-grad-accum", type=int, default=1)
     parser.add_argument("--lora-dry-run", action="store_true")
+    parser.add_argument(
+        "--systems",
+        default="all",
+        help="Systems to run: 'all', 'cll', 'lora_sft', or comma-separated subset",
+    )
     parser.add_argument("--results-dir", default="results")
+    parser.add_argument("--artifacts-dir", default="artifacts/experiments")
     parser.add_argument(
         "--resume",
         action="store_true",
@@ -1294,9 +1403,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         sleep_max_tokens=args.sleep_max_tokens,
         eval_max_tokens=args.eval_max_tokens,
         lora_rank=args.lora_rank,
+        lora_alpha=args.lora_alpha,
         lora_epochs=args.lora_epochs,
+        lora_lr=args.lora_lr,
+        lora_grad_accum=args.lora_grad_accum,
         lora_dry_run=args.lora_dry_run,
+        systems=parse_systems(args.systems),
         results_dir=args.results_dir,
+        artifacts_dir=args.artifacts_dir,
         resume=args.resume,
     )
     runner = NOXExperimentRunner(config=cfg)

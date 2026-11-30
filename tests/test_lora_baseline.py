@@ -6,18 +6,38 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from baselines.interfaces import CommandExecutionResult, LoRASFTConfig
+from baselines.interfaces import (
+    DEFAULT_LORA_TARGET_MODULES,
+    CommandExecutionResult,
+    LoRASFTConfig,
+)
 from baselines.lora_sft import (
     SoupMLXLoRABaseline,
     resolve_mlx_model_name,
 )
 from data.generator import ThematicRoundGenerator
+from data.interfaces import RoundSample
 from loop.llm import MockLLMClient
 
 
 class TestLoRASFTBaseline(unittest.TestCase):
-    def test_config_validation_and_model_alias_resolution(self) -> None:
+    def test_config_defaults_validation_and_model_alias_resolution(self) -> None:
+        default_cfg = LoRASFTConfig()
+        self.assertEqual(default_cfg.lora_rank, 8)
+        self.assertAlmostEqual(default_cfg.lora_alpha, 16.0)
+        self.assertAlmostEqual(default_cfg.learning_rate, 3e-4)
+        self.assertEqual(default_cfg.epochs, 10)
+        self.assertEqual(default_cfg.batch_size, 2)
+        self.assertEqual(default_cfg.gradient_accumulation_steps, 1)
+        self.assertAlmostEqual(default_cfg.warmup_ratio, 0.05)
+        self.assertAlmostEqual(default_cfg.lora_dropout, 0.0)
+        self.assertEqual(default_cfg.logging_steps, 5)
+        self.assertEqual(len(default_cfg.target_modules), 7)
+        self.assertEqual(default_cfg.target_modules, DEFAULT_LORA_TARGET_MODULES)
+        self.assertTrue(default_cfg.include_sample_id_prefix)
+
         self.assertEqual(
             resolve_mlx_model_name("gemma4:e4b"),
             "lmstudio-community/gemma-4-E4B-it-MLX-4bit",
@@ -41,6 +61,16 @@ class TestLoRASFTBaseline(unittest.TestCase):
             LoRASFTConfig(quantization="2bit")
         with self.assertRaises(ValueError):
             LoRASFTConfig(val_split=0.8)
+        with self.assertRaises(ValueError):
+            LoRASFTConfig(gradient_accumulation_steps=0)
+        with self.assertRaises(ValueError):
+            LoRASFTConfig(logging_steps=0)
+        with self.assertRaises(ValueError):
+            LoRASFTConfig(warmup_ratio=0.5)
+        with self.assertRaises(ValueError):
+            LoRASFTConfig(lora_dropout=-0.1)
+        with self.assertRaises(ValueError):
+            LoRASFTConfig(target_modules=("",))
 
     def test_prepare_dataset_and_dry_run_mlx_and_soup(self) -> None:
         gen = ThematicRoundGenerator(seed=42, cases_per_stratum=40)
@@ -126,6 +156,119 @@ class TestLoRASFTBaseline(unittest.TestCase):
             self.assertIn('backend: "mlx"', soup_yaml)
             self.assertIn("r: 4", soup_yaml)
             self.assertIn("epochs: 1", soup_yaml)
+            self.assertIn("lr: 0.0003", soup_yaml)
+            self.assertIn("gradient_accumulation_steps: 1", soup_yaml)
+            self.assertIn("warmup_ratio: 0.05", soup_yaml)
+            self.assertIn("logging_steps: 5", soup_yaml)
+            self.assertIn("dropout: 0.0", soup_yaml)
+            self.assertIn("target_modules:", soup_yaml)
+            self.assertIn('"mlp.down_proj"', soup_yaml)
+
+    def test_prepare_dataset_sample_id_prefix_toggle(self) -> None:
+        samples = [
+            RoundSample("math-r1-lit-0", 0, "math", "Запиши формулу.", "F=ma"),
+            RoundSample(
+                "math-r2-rev-0",
+                1,
+                "math",
+                "Обнови правило.",
+                "42",
+                is_revision=True,
+                supersedes_id="math-r1-rule-0",
+            ),
+            RoundSample("math-r1-rule-1", 0, "math", "Для math-r1-rule-1 вычисли.", "7"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            prefixed = SoupMLXLoRABaseline(LoRASFTConfig(include_sample_id_prefix=True))
+            p_path = prefixed.prepare_dataset(samples, str(Path(tmp_dir) / "prefixed.jsonl"))
+            rows = [json.loads(line) for line in Path(p_path).read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(rows[0]["messages"][0]["content"], "[math-r1-lit-0] Запиши формулу.")
+            self.assertEqual(
+                rows[1]["messages"][0]["content"],
+                "[math-r2-rev-0 | обновление для math-r1-rule-0] Обнови правило.",
+            )
+            self.assertEqual(rows[2]["messages"][0]["content"], "Для math-r1-rule-1 вычисли.")
+
+            raw = SoupMLXLoRABaseline(LoRASFTConfig(include_sample_id_prefix=False))
+            r_path = raw.prepare_dataset(samples, str(Path(tmp_dir) / "raw.jsonl"))
+            raw_rows = [json.loads(line) for line in Path(r_path).read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(raw_rows[0]["messages"][0]["content"], "Запиши формулу.")
+            self.assertEqual(raw_rows[1]["messages"][0]["content"], "Обнови правило.")
+
+    def test_resume_resolution_and_predict_adapter_validation(self) -> None:
+        samples = [RoundSample("math-r1-lit-0", 0, "math", "Prompt?", "Ans")]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            r0_dir = tmp / "r0_adapter"
+            r0_dir.mkdir(parents=True)
+            r0_weights = r0_dir / "adapters.safetensors"
+            r0_weights.write_bytes(b"stub")
+            (r0_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+
+            # Verify --resume resolves directory to adapters.safetensors for both soup and mlx
+            soup_cmds: list[tuple[str, ...]] = []
+
+            def soup_runner(cmd):
+                soup_cmds.append(tuple(cmd))
+                return CommandExecutionResult(returncode=0, stdout="train_loss: 0.25\n")
+
+            soup_cfg = LoRASFTConfig(
+                backend="soup",
+                adapter_output_dir=str(tmp / "out_soup"),
+                dry_run=False,
+            )
+            soup_bl = SoupMLXLoRABaseline(soup_cfg, command_runner=soup_runner)
+            ds = soup_bl.prepare_dataset(samples, str(tmp / "ds.jsonl"))
+            res = soup_bl.train_round(ds, round_index=1, resume_adapter_path=str(r0_dir))
+            self.assertIn("--resume", res.command)
+            resume_idx = res.command.index("--resume")
+            self.assertEqual(res.command[resume_idx + 1], str(r0_weights))
+            self.assertAlmostEqual(res.learning_rate or 0.0, 3e-4)
+            self.assertEqual(res.gradient_accumulation_steps, 1)
+
+            mlx_cfg = LoRASFTConfig(
+                backend="mlx",
+                adapter_output_dir=str(tmp / "out_mlx"),
+                dry_run=True,
+            )
+            mlx_bl = SoupMLXLoRABaseline(mlx_cfg)
+            mlx_res = mlx_bl.train_round(ds, round_index=1, resume_adapter_path=str(r0_dir))
+            self.assertIn("--resume-adapter-file", mlx_res.command)
+            mlx_idx = mlx_res.command.index("--resume-adapter-file")
+            self.assertEqual(mlx_res.command[mlx_idx + 1], str(r0_weights))
+
+            # Missing resume adapter file must fail fast before launching training
+            with self.assertRaises(FileNotFoundError):
+                soup_bl.train_round(ds, round_index=1, resume_adapter_path=str(tmp / "missing_dir"))
+
+            # predict() fails fast if adapter_path is missing or incomplete
+            with self.assertRaises(FileNotFoundError):
+                soup_bl.predict("q", adapter_path=str(tmp / "missing_adapter"))
+            incomplete_dir = tmp / "incomplete"
+            incomplete_dir.mkdir()
+            (incomplete_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+            with self.assertRaises(FileNotFoundError):
+                soup_bl.predict("q", adapter_path=str(incomplete_dir))
+
+            # Valid adapter_path passes through to MLXLocalClient and caches by (model, adapter_path)
+            created_clients: list[tuple[str, str | None]] = []
+
+            class FakeMLXClient:
+                def __init__(self, *, model_id: str, adapter_path: str | None = None, max_tokens: int = 1024):
+                    created_clients.append((model_id, adapter_path))
+                    self.adapter_path = adapter_path
+                    self.last_parsed_output = None
+
+                def predict(self, prompt: str) -> str:
+                    return f"pred:{self.adapter_path}:{prompt}"
+
+            with patch("baselines.lora_sft.MLXLocalClient", FakeMLXClient):
+                out1 = soup_bl.predict("hello", adapter_path=str(r0_dir))
+                out2 = soup_bl.predict("world", adapter_path=str(r0_dir))
+            self.assertEqual(out1, f"pred:{r0_dir}:hello")
+            self.assertEqual(out2, f"pred:{r0_dir}:world")
+            self.assertEqual(len(created_clients), 1)
+            self.assertEqual(created_clients[0][1], str(r0_dir))
 
     def test_validate_dataset_and_non_dry_run_with_mock_runner(self) -> None:
         gen = ThematicRoundGenerator(seed=42, cases_per_stratum=40)
